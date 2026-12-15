@@ -1,0 +1,4 @@
+ALTER TABLE jobs ADD COLUMN resume_reason TEXT;
+ALTER TABLE jobs ADD COLUMN retained_until TEXT;
+ALTER TABLE jobs ADD COLUMN retained_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN resume_phase TEXT;

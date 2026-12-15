@@ -1,0 +1,8 @@
+packaging==26.3
+setuptools==80.9.0
+wheel==0.45.1
+altgraph==0.17.5
+pefile==2023.2.7
+pywin32-ctypes==0.2.3
+pyinstaller-hooks-contrib==2026.11
+pyinstaller==6.22.2

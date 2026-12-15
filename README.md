@@ -1,0 +1,69 @@
+# Umeko RubikSQL
+
+Umeko 的 Cowork 数据角色通过 MCP 标准输入输出调用 RubikSQL。用户添加 Excel 或 CSV 后，引擎把表格导入本地 SQLite，建立知识索引，用中文问题检索相关内容并执行查询。桥接程序提供 `add_data_file`、`data_status`、`list_data` 和 `ask`。
+
+## 安装与运行
+
+Umeko 从内置目录读取 [GitHub Releases](https://github.com/umekolab/umeko-rubiksql/releases) 地址、大小和 SHA-256，分别下载引擎和中文嵌入模型。离线用户可在 Umeko 中导入同一对 ZIP。引擎包解压后保留整个 `rubik/` 目录，入口是 `rubik/rubik.exe`。权重包解压后包含 `bge-base-zh-v1.5/model.onnx` 和 `bge-base-zh-v1.5/tokenizer.json`。引擎升级时可复用同一版模型。
+
+Umeko 启动进程时传入以下环境变量。
+
+|变量|用途|
+|---|---|
+|`RUBIK_HOME`|当前用户可写的状态和数据目录|
+|`RUBIK_WEIGHTS`|包含两个模型文件的 `bge-base-zh-v1.5` 目录绝对路径|
+|`RUBIK_EMBED_MODEL`|本地嵌入模型名 `bge-base-zh-v1.5`|
+|`RUBIK_CHAT_URL`|兼容 OpenAI 的聊天服务基础地址，含 `/v1`|
+|`RUBIK_CHAT_KEY`|聊天服务访问密钥，由宿主进程传入|
+|`RUBIK_CHAT_MODEL`|聊天服务使用的模型名|
+
+## 构建
+
+在 Windows x64 上，从仓库根目录用全新的 Python 3.11.9 虚拟环境执行下列命令。脚本按提交时间生成 UTC 构建标记，在暂存目录用 PyInstaller 6.22.2 打包。`--weights` 从固定修订生成首版权重。后续构建省略该参数，使用已发布权重的元数据。
+
+```powershell
+python -m pip install --no-deps --ignore-installed --report tools.json -r requirements-build.txt
+python -m pip install --no-deps --no-build-isolation --report runtime.json -r requirements-windows.txt
+python packaging/bundle.py 0.0.1-pre --weights
+```
+
+输出在 `release/`。发布时用 GitHub Actions 的 Package Windows 工作流指定新版本。引擎发布页包含 `manifest.json`，模型使用独立标签 `weights-bge-base-zh-v1.5-r1`。
+
+## 许可
+
+本项目采用 [MIT 许可证](LICENSE)。引擎发布页提供 `inventory.json`，列出引擎和权重包含的第三方组件。
+
+## 致谢
+
+[RubikSQL](https://github.com/RubikSQL/RubikSQL) 与[论文](https://arxiv.org/abs/2508.17590)提供自然语言查询和知识库方法。引擎使用 Magolor 的 [HeavenBase](https://pypi.org/project/heavenbase/) 随仓库分发的 wheel。本地中文嵌入采用 [BAAI bge-base-zh-v1.5](https://huggingface.co/BAAI/bge-base-zh-v1.5) 的 [Xenova ONNX 导出](https://huggingface.co/Xenova/bge-base-zh-v1.5)。
+
+---
+
+## English
+
+Umeko's Cowork data role talks to RubikSQL over MCP stdio. The engine imports Excel and CSV files into local SQLite, indexes the tables, retrieves context for a question and runs SQL. The bridge exposes `add_data_file`, `data_status`, `list_data` and `ask`.
+
+### Installation and configuration
+
+Umeko uses its built-in catalog to download the engine and embedding model from [GitHub Releases](https://github.com/umekolab/umeko-rubiksql/releases) and check their sizes and SHA-256 digests. Offline import uses the same two ZIP files. Keep the whole `rubik/` folder and start `rubik/rubik.exe`. The model archive contains `bge-base-zh-v1.5/model.onnx` and `bge-base-zh-v1.5/tokenizer.json`. Engine upgrades reuse the installed model version.
+
+|Variable|Value supplied by Umeko|
+|---|---|
+|`RUBIK_HOME`|Writable per-user data and state directory|
+|`RUBIK_WEIGHTS`|Absolute path to the `bge-base-zh-v1.5` folder containing both files|
+|`RUBIK_EMBED_MODEL`|Local embedding model name, `bge-base-zh-v1.5`|
+|`RUBIK_CHAT_URL`|OpenAI-compatible chat base URL including `/v1`|
+|`RUBIK_CHAT_KEY`|Chat service key passed through the process environment|
+|`RUBIK_CHAT_MODEL`|Chat model name|
+
+### Building
+
+Run the PowerShell commands above from the repository root in a fresh Python 3.11.9 virtual environment on Windows x64. PyInstaller 6.22.2 freezes a staging copy with the commit time in UTC. The first build uses `--weights` to fetch the pinned model. Subsequent builds omit the flag and read published model metadata with GitHub CLI. Find the output in `release/`. Use the Package Windows workflow with a fresh version for each release. The engine release carries `manifest.json`. The weights use their own tag, `weights-bge-base-zh-v1.5-r1`.
+
+### License
+
+This project uses the [MIT License](LICENSE). Each engine release includes `inventory.json` with the third-party components in both archives.
+
+### Credits
+
+[RubikSQL](https://github.com/RubikSQL/RubikSQL) and its [paper](https://arxiv.org/abs/2508.17590) describe the knowledge-based SQL approach. The engine uses the vendored wheel of [HeavenBase](https://pypi.org/project/heavenbase/) by Magolor. Local embeddings use [BAAI bge-base-zh-v1.5](https://huggingface.co/BAAI/bge-base-zh-v1.5) exported to [ONNX by Xenova](https://huggingface.co/Xenova/bge-base-zh-v1.5).

@@ -1,0 +1,51 @@
+{
+  "overview": {
+    "sales": 13,
+    "orders": 13,
+    "aov": 13,
+    "margin": 13,
+    "weekly": {
+      "2026 年": 13,
+      "2025 年": 13
+    }
+  },
+  "trend": {
+    "latest": 8,
+    "cumulative": 13,
+    "daily-average": 14,
+    "weekly-change": 12,
+    "weekly": {
+      "同比增速": 13
+    },
+    "daily": {
+      "每日GMV": 91,
+      "7日均线": 91
+    }
+  },
+  "rank": {
+    "pareto": {
+      "累计占比": 10
+    }
+  },
+  "funnel": {
+    "visitors": 4,
+    "registration-rate": 5,
+    "first-rate": 5,
+    "overall-rate": 5,
+    "channel-trend": {
+      "搜索": 8,
+      "信息流": 8,
+      "社交分享": 8,
+      "应用商店": 8
+    }
+  },
+  "attr": {
+    "refund-rate": 8,
+    "refund-orders": 8,
+    "refund-amount": 8,
+    "extra-amount": 8,
+    "daily-rate": {
+      "退款率": 30
+    }
+  }
+}

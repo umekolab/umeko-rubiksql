@@ -1,0 +1,80 @@
+name: Package Windows
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Engine version without v
+        required: true
+        type: string
+      weights:
+        description: Build and publish the first weights release
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency: umeko-rubiksql-publish
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 55
+    env:
+      PYTHONUTF8: "1"
+      PYTHON_DOTENV_DISABLED: "1"
+      VERSION: ${{ inputs.version }}
+      WEIGHTS: ${{ inputs.weights }}
+      WEIGHTS_TAG: weights-bge-base-zh-v1.5-r1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11.9"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements-*.txt
+      - name: Reserve only new versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:VERSION -cnotmatch '^\d+\.\d+\.\d+(-[a-z0-9.-]+)?$') { throw "Invalid version" }
+          $tags = @("v$env:VERSION")
+          if ($env:WEIGHTS -eq "true") { $tags += $env:WEIGHTS_TAG }
+          $taken = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[].tag_name'
+          if ($LASTEXITCODE) { throw "Cannot list releases" }
+          foreach ($tag in $tags) {
+            if (($taken -contains $tag) -or (git tag --list $tag)) { throw "Version already used" }
+          }
+      - name: Install locked packages
+        shell: cmd
+        run: |
+          python -m pip install --no-deps --ignore-installed --report tools.json -r requirements-build.txt || exit /b 1
+          python -m pip install --no-deps --no-build-isolation --report runtime.json -r requirements-windows.txt || exit /b 1
+      - name: Build, validate and inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $options = @()
+          if ($env:WEIGHTS -eq "true") { $options += "--weights" }
+          python packaging/bundle.py $env:VERSION @options
+          if ($LASTEXITCODE) { throw "Packaging failed" }
+          python packaging/inventory.py
+          if ($LASTEXITCODE) { throw "Inventory failed" }
+      - name: Upload to drafts and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          function Publish-Bundle($tag, $files, $preview) {
+            gh release create $tag --draft --target $env:GITHUB_SHA --title $tag --notes "Umeko data Q&A · $tag" --prerelease=$preview
+            if ($LASTEXITCODE) { throw "Draft failed" }
+            gh release upload $tag @files
+            if ($LASTEXITCODE) { throw "Upload failed" }
+            gh release edit $tag --draft=false
+            if ($LASTEXITCODE) { throw "Publication failed" }
+          }
+          if ($env:WEIGHTS -eq "true") {
+            Publish-Bundle $env:WEIGHTS_TAG @("release/bge-base-zh-v1.5-r1.zip") "false"
+          }
+          $preview = ($env:VERSION.Contains("-")).ToString().ToLowerInvariant()
+          Publish-Bundle "v$env:VERSION" @("release/rubik-$env:VERSION-windows-x64.zip","release/manifest.json","inventory.json") $preview
