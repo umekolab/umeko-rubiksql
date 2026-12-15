@@ -16,6 +16,7 @@ import time
 from uuid import uuid4
 
 import httpx
+from cryptography.fernet import Fernet
 
 RECEIVED = '已收到这份数据，马上开始学习。'
 READY = '这份数据已经学好了，可以开始提问。'
@@ -51,7 +52,10 @@ class Bridge:
         self.lock.acquire(timeout=0)
         self.path = self.root/'bridge.json'
         self.state = json.loads(self.path.read_text('utf8')) if self.path.exists() else {
-            'secret': secrets.token_urlsafe(32), 'files': {}, 'runs': {}, 'ports': {}}
+            'secret': Fernet.generate_key().decode('ascii'), 'files': {}, 'runs': {}, 'ports': {}}
+        # Restore the omitted Base64 padding in state created by the first preview.
+        if re.fullmatch(r'[A-Za-z0-9_-]{43}', self.state['secret']):
+            self.state['secret'] += '='
         self.children = []
         logging.getLogger('httpx').setLevel(logging.WARNING)
         self.http = httpx.Client(trust_env=False, timeout=180)
