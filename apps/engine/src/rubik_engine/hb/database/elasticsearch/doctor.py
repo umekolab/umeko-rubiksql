@@ -454,7 +454,7 @@ def report(connection: Mapping[str, Any], allowlist: tuple[str, ...], *, timeout
         for observed in clients:
             observed.close()
         if any(runtime.is_mrs_node(node) for node in runtime.nodes.nodes):
-            lines.extend(("", "  MRS 版本与配置说明（文档基线，不代表本次已验证配置）：",
+            lines.extend(("", "  MRS 版本与配置说明：",
                           "    " + MRS_VERSION_HINT, "    " + LOOPBACK_HINT,
                           "    " + MRS_AUTHORIZATION_HINT, "    " + MRS_MEMORY_HINT,
                           "    " + MRS_TLS_HINT))

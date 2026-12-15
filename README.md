@@ -19,12 +19,12 @@ Umeko 启动进程时传入以下环境变量。
 
 ## 构建
 
-在 Windows x64 上，从仓库根目录用全新的 Python 3.11.9 虚拟环境执行下列命令。脚本按提交时间生成 UTC 构建标记，在暂存目录用 PyInstaller 6.22.2 打包。`--weights` 从固定修订生成首版权重。后续构建省略该参数，使用已发布权重的元数据。
+在 Windows x64 上，从仓库根目录用全新的 Python 3.11.9 虚拟环境执行下列命令。脚本按提交时间生成 UTC 构建标记，在暂存目录用 PyInstaller 6.22.2 打包。仅在构建新版权重时添加 `--weights`。下例通过 GitHub CLI 读取已发布权重的元数据。
 
 ```powershell
 python -m pip install --no-deps --ignore-installed --report tools.json -r requirements-build.txt
 python -m pip install --no-deps --no-build-isolation --report runtime.json -r requirements-windows.txt
-python packaging/bundle.py 0.0.1-pre --weights
+python packaging/bundle.py 0.0.2-pre
 ```
 
 输出在 `release/`。发布时用 GitHub Actions 的 Package Windows 工作流指定新版本。引擎发布页包含 `manifest.json`，模型使用独立标签 `weights-bge-base-zh-v1.5-r1`。
@@ -58,7 +58,7 @@ Umeko uses its built-in catalog to download the engine and embedding model from 
 
 ### Building
 
-Run the PowerShell commands above from the repository root in a fresh Python 3.11.9 virtual environment on Windows x64. PyInstaller 6.22.2 freezes a staging copy with the commit time in UTC. The first build uses `--weights` to fetch the pinned model. Subsequent builds omit the flag and read published model metadata with GitHub CLI. Find the output in `release/`. Use the Package Windows workflow with a fresh version for each release. The engine release carries `manifest.json`. The weights use their own tag, `weights-bge-base-zh-v1.5-r1`.
+Run the PowerShell commands above from the repository root in a fresh Python 3.11.9 virtual environment on Windows x64. PyInstaller 6.22.2 freezes a staging copy with the commit time in UTC. Use `--weights` only when building a new weights release. The example reads the published weights metadata with GitHub CLI. Find the output in `release/`. Use the Package Windows workflow with a fresh version for each release. The engine release carries `manifest.json`. The weights use their own tag, `weights-bge-base-zh-v1.5-r1`.
 
 ### License
 

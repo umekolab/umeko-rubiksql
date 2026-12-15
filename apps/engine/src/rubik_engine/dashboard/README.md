@@ -1,7 +1,6 @@
 # 结构化看板 v1
 
-[models.py](models.py) 中的 Pydantic 模型定义 v1 契约（`schema_version="1.0"`）；
-对应前端类型为 [dashboard.ts](../../../../web/src/lib/contracts/dashboard.ts)。
+[models.py](models.py) 中的 Pydantic 模型定义 v1 契约（`schema_version="1.0"`）。
 HTTP 请求模型和路由见 [routes_dashboard.py](../api/routes_dashboard.py)，流程见 [service.py](service.py)。
 普通问答不经过本目录。看板和版本的持久化由 web 管理，请求携带当前 snapshot。
 

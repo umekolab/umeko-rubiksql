@@ -1,8 +1,7 @@
 """Database-only lexical evidence for a document's possible owning row.
 
-Adapted from docs-link-exp's rules-v3 dictionary and round2 document owner
-selection. Inputs are caller-authorized table snapshots; this module performs
-no database, filesystem, model, retrieval-filter or ranking operations. A high
+Inputs are caller-authorized table snapshots; this module performs no
+database, filesystem, model, retrieval-filter or ranking operations. A high
 lexical confidence is not proof that a document belongs to a row. Whole-corpus
 document-frequency suppression from the experiment requires corpus statistics
 and is deliberately outside this per-document interface.

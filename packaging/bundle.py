@@ -98,6 +98,7 @@ def validate(doc, version):
             [f"v{version}/rubik-{version}-windows-x64.zip", f"{TAG}/{WEIGHTS}.zip"], strict=True):
         for field in ("id", "capability", "kind", "version"):
             require(isinstance(asset[field], str) and asset[field], field)
+        require(len(asset["version"].split(".")) == 3, asset["version"])
         require(asset["kind"] == kind and asset["version"] == ver, kind)
         require(isinstance(asset["names"], list) and len(asset["names"]) == 2 and
                 all(isinstance(v, str) and v for v in asset["names"]), "names")
@@ -110,7 +111,7 @@ def validate(doc, version):
 
 if __name__ == "__main__":
     version = sys.argv[1]
-    require(re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?", version), version)
+    require(re.fullmatch(r"^\d+\.\d+\.\d+(-[a-z0-9-]+)?$", version), version)
     OUT.mkdir()
     name = f"rubik-{version}-windows-x64"
     exe = engine(name)

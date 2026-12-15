@@ -1,4 +1,4 @@
-"""``python -m rubik_engine doctor <kind> …``：不依赖 web 与 engine.db，直接跑连接测试的步骤清单，供客户现场排障。
+"""``python -m rubik_engine doctor <kind> …``：不依赖 web 与 engine.db，直接跑连接测试的步骤清单，用于排查连接问题。
 
 子命令与参数由类型注册表生成：每个连接字段一个 ``--kebab-case`` 参数；秘密字段不收明文参数，从
 ``--<字段>-file FILE`` 或环境变量 ``RUBIK_DOCTOR_<字段>`` 读；文件类凭据用 ``--keytab FILE``、``--ca FILE``、
