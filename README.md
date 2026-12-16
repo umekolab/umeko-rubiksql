@@ -14,8 +14,11 @@ Umeko 启动进程时传入以下环境变量。
 |`RUBIK_WEIGHTS`|包含两个模型文件的 `bge-base-zh-v1.5` 目录绝对路径|
 |`RUBIK_EMBED_MODEL`|本地嵌入模型名 `bge-base-zh-v1.5`|
 |`RUBIK_CHAT_URL`|兼容 OpenAI 的聊天服务基础地址，含 `/v1`|
-|`RUBIK_CHAT_KEY`|聊天服务访问密钥，由宿主进程传入|
+|`RUBIK_CHAT_KEY`|聊天服务访问密钥，由宿主进程传入，只保存在内存中，不写入磁盘|
 |`RUBIK_CHAT_MODEL`|聊天服务使用的模型名|
+|`RUBIK_EXPORT_DIR`|可选。本对话导出 CSV 的目录；未设置或不可写时使用 `RUBIK_HOME/exports`|
+
+同一个 RUBIK_HOME 下的多个对话共用一个后台服务。第一次调用工具时由 rubik.exe 启动该服务，服务再启动引擎和嵌入进程，空闲 10 分钟后自动退出。后台服务留在启动它的 Windows 作业对象中，宿主应让所有对话共用同一个作业对象，否则关闭一个对话的作业会同时结束其他对话正在使用的服务。聊天密钥只保存在服务内存中，引擎通过本机回环地址上的中转访问聊天服务。ask 支持 MCP 取消通知，运行期间约每 10 秒发送一次进度通知，客户端应在收到进度时重新计算请求超时，或使用足够长的超时。data_status 除中文说明外还返回结构化结果，格式见 apps/umeko-bridge/contract.py。
 
 ## 构建
 
@@ -24,7 +27,7 @@ Umeko 启动进程时传入以下环境变量。
 ```powershell
 python -m pip install --no-deps --ignore-installed --report tools.json -r requirements-build.txt
 python -m pip install --no-deps --no-build-isolation --report runtime.json -r requirements-windows.txt
-python packaging/bundle.py 0.0.2-pre
+python packaging/bundle.py 0.1.0
 ```
 
 输出在 `release/`。发布时用 GitHub Actions 的 Package Windows 工作流指定新版本。引擎发布页包含 `manifest.json`，模型使用独立标签 `weights-bge-base-zh-v1.5-r1`。
@@ -53,8 +56,11 @@ Umeko uses its built-in catalog to download the engine and embedding model from 
 |`RUBIK_WEIGHTS`|Absolute path to the `bge-base-zh-v1.5` folder containing both files|
 |`RUBIK_EMBED_MODEL`|Local embedding model name, `bge-base-zh-v1.5`|
 |`RUBIK_CHAT_URL`|OpenAI-compatible chat base URL including `/v1`|
-|`RUBIK_CHAT_KEY`|Chat service key passed through the process environment|
+|`RUBIK_CHAT_KEY`|Chat service key passed through the process environment; kept in memory only, never written to disk|
 |`RUBIK_CHAT_MODEL`|Chat model name|
+|`RUBIK_EXPORT_DIR`|Optional. Folder for this conversation's CSV exports; `RUBIK_HOME/exports` when unset or not writable|
+
+All conversations that share a RUBIK_HOME use one background service. The first tool call starts it from rubik.exe; the service starts the engine and the embedding process and exits after 10 idle minutes. The service stays in the Windows job object of the process that started it, so hosts should run all conversations in one job object; closing a per-conversation job would also end the service that other conversations are using. The chat key stays in the service's memory; the engine reaches the chat service through a relay on the loopback interface. ask supports MCP cancellation and sends a progress notification about every 10 seconds while it runs; clients should restart their request timeout on progress or use a long timeout. Besides its Chinese text, data_status returns structured content; see apps/umeko-bridge/contract.py for the schema.
 
 ### Building
 

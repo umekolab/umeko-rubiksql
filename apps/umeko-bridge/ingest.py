@@ -19,18 +19,42 @@ def ident(s):
     return '"' + s.replace('"', '""') + '"'
 
 
+# https://sqlite.org/lang_keywords.html (all builds, including optional features)
+SQLITE_WORDS = set("""ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND AS ASC ATTACH AUTOINCREMENT
+BEFORE BEGIN BETWEEN BY CASCADE CASE CAST CHECK COLLATE COLUMN COMMIT CONFLICT
+CONSTRAINT CREATE CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP DATABASE
+DEFAULT DEFERRABLE DEFERRED DELETE DESC DETACH DISTINCT DO DROP EACH ELSE END ESCAPE
+EXCEPT EXCLUDE EXCLUSIVE EXISTS EXPLAIN FAIL FILTER FIRST FOLLOWING FOR FOREIGN FROM
+FULL GENERATED GLOB GROUP GROUPS HAVING IF IGNORE IMMEDIATE IN INDEX INDEXED
+INITIALLY INNER INSERT INSTEAD INTERSECT INTO IS ISNULL JOIN KEY LAST LEFT LIKE
+LIMIT MATCH MATERIALIZED NATURAL NO NOT NOTHING NOTNULL NULL NULLS OF OFFSET ON OR
+ORDER OTHERS OUTER OVER PARTITION PLAN PRAGMA PRECEDING PRIMARY QUERY RAISE RANGE
+RECURSIVE REFERENCES REGEXP REINDEX RELEASE RENAME REPLACE RESTRICT RETURNING RIGHT
+ROLLBACK ROW ROWS SAVEPOINT SELECT SET TABLE TEMP TEMPORARY THEN TIES TO TRANSACTION
+TRIGGER UNBOUNDED UNION UNIQUE UPDATE USING VACUUM VALUES VIEW VIRTUAL WHEN WHERE
+WINDOW WITH WITHOUT""".split())
+
+
+def safe_name(value, index, used, prefix):
+    from sqlglot.dialects.sqlite import SQLite
+    base=re.sub(r'[\W_]+','_',str(value if value is not None else '')).strip('_') or f'{prefix}{index}'
+    if (base[0].isdigit() or base.upper() in SQLITE_WORDS or
+            base.lower() in SQLite.Generator.RESERVED_KEYWORDS or
+            base.upper() in SQLite.Generator.RESERVED_KEYWORDS or base.lower().startswith('sqlite_')):
+        base='_'+base
+    name=base[:64]
+    n=2
+    while name.casefold() in used:
+        suffix=f'_{n}'
+        name=base[:64-len(suffix)]+suffix
+        n+=1
+    used.add(name.casefold())
+    return name
+
+
 def headers(values):
-    names, used = [], set()
-    for i, value in enumerate(values, 1):
-        stem = str(value).strip() if value is not None else ''
-        stem = stem or f'列{i}'
-        name, n = stem, 1
-        while name.casefold() in used:
-            n += 1
-            name = f'{stem}_{n}'
-        used.add(name.casefold())
-        names.append(name)
-    return names
+    used=set()
+    return [safe_name(v,i,used,'列') for i,v in enumerate(values,1)]
 
 
 def cell(x):
@@ -53,22 +77,53 @@ def cell(x):
 
 
 @contextmanager
-def sheets(path):
+def sheets(path, csv_info):
     if path.suffix.lower() == '.csv':
-        encoding = 'utf-8-sig'
-        try:
-            with path.open(encoding=encoding) as f:
-                for _ in f:
-                    pass
-        except UnicodeDecodeError:
-            encoding = 'gb18030'
+        if not csv_info:
+            for enc in ('utf-8-sig','gb18030'):
+                try:
+                    with path.open(encoding=enc) as f:
+                        csv_info.extend((enc,sum(1 for _ in f)))
+                    break
+                except UnicodeDecodeError:
+                    if enc=='gb18030':
+                        raise
+        encoding,line_count=csv_info
         with path.open(encoding=encoding, newline='') as f:
-            yield [(path.stem, csv.reader(f))]
+            yield [(path.stem, csv.reader(f), line_count)]
+    elif path.suffix.lower() == '.xls':
+        import xlrd
+        book=xlrd.open_workbook(str(path),on_demand=True)
+        def legacy_rows(sheet):
+            for i in range(sheet.nrows):
+                yield [xlrd.xldate_as_datetime(c.value,book.datemode) if c.ctype==xlrd.XL_CELL_DATE
+                       else None if c.ctype in (xlrd.XL_CELL_ERROR,xlrd.XL_CELL_BLANK,xlrd.XL_CELL_EMPTY)
+                       else int(c.value) if c.ctype==xlrd.XL_CELL_NUMBER and c.value.is_integer()
+                       else c.value for c in sheet.row(i)]
+        try:
+            yield [(sheet.name,legacy_rows(sheet),sheet.nrows) for sheet in book.sheets()]
+        finally:
+            book.release_resources()
     elif path.suffix.lower() == '.xlsx':
         with closing(openpyxl.load_workbook(path, read_only=True, data_only=True)) as book:
-            yield [(sheet.title, sheet.iter_rows(values_only=True)) for sheet in book]
+            yield [(sheet.title, sheet.iter_rows(values_only=True), sheet.max_row) for sheet in book]
     else:
-        raise ValueError('仅支持 .xlsx 和 .csv')
+        raise ValueError(path.suffix)
+
+
+def batched(rows, phase, index, count, estimate, progress):
+    # Both passes have equal weight. Write-only XLSX files can omit dimensions.
+    def report(fraction):
+        if progress:
+            progress(15 * phase + int(15 * (index + fraction) / count), 30)
+
+    report(0)
+    for i, row in enumerate(rows, 1):
+        if i % 1000 == 0:
+            fraction = i / estimate if estimate else i / (i + 10000)
+            report(min(.99, fraction))
+        yield row
+    report(1)
 
 
 def records(rows):
@@ -80,10 +135,11 @@ def records(rows):
 def convert(path: Path, dest: Path, progress=None):
     tmp = dest.with_name(uuid4().hex + '.tmp')
     layout = {}
-    with sheets(path) as tables:
-        for sheet_index, (title, rows) in enumerate(tables, 1):
-            if progress:
-                progress(sheet_index, len(tables))
+    used=set()
+    csv_info = []
+    with sheets(path, csv_info) as tables:
+        for index, (title, rows, estimate) in enumerate(tables):
+            rows = batched(rows, 0, index, len(tables), estimate, progress)
             first, start, header, kinds = None, -1, (), []
             for pos, row in records(rows):
                 if first is None:
@@ -104,15 +160,16 @@ def convert(path: Path, dest: Path, progress=None):
                 start, header = first
                 kinds.extend([0] * (len(header) - len(kinds)))
             names = headers([*header, *([None] * (len(kinds) - len(header)))])
-            layout[title] = start, names, kinds
+            layout[index] = safe_name(title,index+1,used,"表"), start, names, kinds, pos + 1
     if not layout:
-        raise ValueError('文件没有非空工作表')
+        raise ValueError('empty workbook')
     try:
-        with closing(sqlite3.connect(tmp)) as db, db, sheets(path) as tables:
-            for title, rows in tables:
-                if title not in layout:
+        with closing(sqlite3.connect(tmp)) as db, db, sheets(path, csv_info) as tables:
+            for index, (title, rows, _) in enumerate(tables):
+                if index not in layout:
                     continue
-                start, names, kinds = layout[title]
+                title, start, names, kinds, count = layout[index]
+                rows = batched(rows, 1, index, len(tables), count, progress)
                 types = ('TEXT', 'INTEGER', 'REAL', 'TEXT')
                 defs = ','.join(f'{ident(n)} {types[k]}' for n, k in zip(names, kinds))
                 db.execute(f'CREATE TABLE {ident(title)} ({defs})')
@@ -122,7 +179,9 @@ def convert(path: Path, dest: Path, progress=None):
                             yield tuple((cell(v)[0] if k != 3 or not isinstance(v, str) else v)
                                         for v, k in zip(chain(row, [None]*len(names)), kinds))
                 db.executemany(f'INSERT INTO {ident(title)} VALUES ({",".join("?"*len(names))})', data())
+        if progress:
+            progress(30, 30)
         os.replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
-    return list(layout)
+    return [row[0] for row in layout.values()]
