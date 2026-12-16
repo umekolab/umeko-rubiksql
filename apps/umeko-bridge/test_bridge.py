@@ -17,7 +17,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from ingest import convert
-from rubik import Bridge, READY, RECEIVED, REBUILD, RESUMING, choose_port, EMPTY, SOURCE_ERROR, CLARIFY_ERROR, ASK_ERROR, FILE_ERROR, BUILD_ERROR
+from rubik import Bridge, START_ERROR, READY, RECEIVED, REBUILD, RESUMING, choose_port, EMPTY, SOURCE_ERROR, CLARIFY_ERROR, ASK_ERROR, FILE_ERROR, BUILD_ERROR
 
 
 class Contracts(unittest.TestCase):
@@ -152,6 +152,26 @@ class Contracts(unittest.TestCase):
         self.b.api=Mock(return_value={})
         self.assertEqual(self.b.ask('q',None,None)['status'],ASK_ERROR)
 
+    def test_long_export_fallback(self):
+        from contextlib import nullcontext, redirect_stderr
+        import io
+        self.b.url='http://127.0.0.1'
+        self.b.headers={}
+        self.b.state['project']='p'
+        self.b.api=Mock(side_effect=[{'run_id':'run'},{'export_id':'export'}])
+        frame=dict(frame_id='f',sql='select 1')
+        self.b.wait=Mock(side_effect=[dict(status='done',result=dict(frames=[frame],
+                         main_frame_id='f',answer_markdown='ok')),dict(status='success')])
+        resp=Mock()
+        resp.iter_bytes.return_value=[b'amount\n1\n']
+        folder=self.root/('x'*200)
+        with patch.object(self.b.http,'stream',return_value=nullcontext(resp)), redirect_stderr(io.StringIO()) as log:
+            result=self.b.run_question('q',self.row(),None,folder)
+        self.assertFalse(folder.exists())
+        self.assertEqual(Path(result['csv']).parent,self.b.root/'exports')
+        self.assertGreater(Path(result['csv']).stat().st_size,0)
+        self.assertIn('limit=200',log.getvalue())
+
     def test_partial_export_is_removed(self):
         from contextlib import nullcontext
         def chunks():
@@ -196,6 +216,7 @@ class Contracts(unittest.TestCase):
             self.b.api=Mock(side_effect=[err,[dict(status='running')],[],{'job_id':'ok'}])
             with patch.object(self.b.closing,'wait',return_value=False):
                 self.assertEqual(self.b.submit_build(path,{}),{'job_id':'ok'})
+            self.assertEqual(self.b.api.call_args_list[1].args[0],'/jobs?limit=-1')
 
     @unittest.skipUnless(importlib.util.find_spec('xlwt'), 'xlwt')
     def test_legacy(self):
@@ -237,12 +258,430 @@ class Contracts(unittest.TestCase):
             self.assertFalse(self.b.background())
             self.assertFalse(self.b.pending)
 
+    @unittest.skipUnless(importlib.util.find_spec('rubik_engine'), 'engine')
+    def test_prestart_binding(self):
+        from rubik import bind_services
+        from types import SimpleNamespace
+        services=Mock()
+        m=services.models
+        m.list_chat.return_value=[SimpleNamespace(id='chat')]
+        m.list_embeddings.return_value=[
+            SimpleNamespace(id=k,is_active=k=='a',model='m',base_url='old') for k in 'ab']
+        services.jobs.list.return_value=[
+            dict(id='r',kind='embedding_rebuild',status='queued'),
+            dict(id='s',kind='source_build',status='running'),
+            dict(id='p',kind='source_build',status='paused')]
+        bind_services(services,{'model':'current'},dict(model='m',base_url='new'))
+        m.update_chat.assert_called_once_with('chat',{'model':'current'})
+        self.assertEqual([c.args for c in m.update_embedding.call_args_list],[
+            ('b',dict(base_url='new'))])
+        self.assertEqual([c.args[0] for c in services.jobs.pause.call_args_list],['r','s'])
+        services.jobs.pause.reset_mock()
+        m.list_embeddings.return_value[0].model='other'
+        bind_services(services,{},dict(model='m',base_url='old'))
+        self.assertEqual(services.jobs.pause.call_count,2)
+        m.update_embedding.side_effect=OSError()
+        with self.assertRaises(OSError):
+            bind_services(services,{},dict(model='m',base_url='new'))
+
+    def test_locked_temp_is_not_fatal(self):
+        from contextlib import redirect_stderr
+        import io
+        self.b.close()
+        p=self.b.root/'locked.sqlite.tmp'
+        p.touch()
+        other=p.with_name('second.sqlite.tmp')
+        other.touch()
+        unlink=Path.unlink
+        def blocked(path,*a,**kw):
+            if path==p:
+                raise PermissionError()
+            return unlink(path,*a,**kw)
+        with patch.object(Path,'unlink',blocked),redirect_stderr(io.StringIO()) as err,closing(Bridge()):
+            self.assertFalse(other.exists())
+            self.assertEqual(len(err.getvalue().splitlines()),1)
+
+    def test_add_while_closing(self):
+        self.ready()
+        self.b.closing.set()
+        with patch.object(self.b,'schedule') as schedule:
+            self.assertFalse(self.b.state['files'])
+            self.assertEqual(self.b.add(str(self.file)),START_ERROR)
+            schedule.assert_not_called()
+            self.assertFalse(self.b.state['files'])
+
+    def test_start_locking(self):
+        b=self.b
+        with patch('rubik.Relay'),patch.dict(os.environ,RUBIK_WEIGHTS=str(self.root)):
+            b.chat=('http://localhost','key','local')
+            b.configure_chat=Mock()
+            b.launch=lambda role,*args: ('here',{'version':'v','data':[{'dimensions':1}]},1)
+            b.monitor=Mock()
+            b.activate=lambda *args:b.rebuilding('id')
+            orig=b.available.set
+            calls=[]
+            def available():
+                calls.append((b.mutex._is_owned(),'rebuild' in b.state))
+                orig()
+            with patch.object(b.available,'set',available):
+                b.start()
+            self.assertEqual(calls,[(True,False)])
+
+    def test_failed_join_outside_lock(self):
+        b=self.b
+        seen=[]
+        t=Mock()
+        t.join.side_effect=lambda **kw:seen.append(b.mutex._is_owned())
+        b.importing.add(t)
+        with patch('rubik.validate_url',side_effect=ValueError):
+            b.chat=('invalid','','')
+            b.start()
+        self.assertEqual(seen,[False])
+
+    def test_failed_replacement(self):
+        b=self.b
+        row=self.row()
+        row.update(engine_id='physical',replace_job='job')
+        b.api=Mock(side_effect=[[dict(target_id='physical',status='failed',id='job')],dict(job_id='fresh')])
+        b.replace_builds()
+        self.assertEqual(row['job'],'fresh')
+        self.assertEqual(b.api.call_args.args[0],'/sources/physical/rebuild')
+    def test_resume_no_checkpoint(self):
+        b=self.b
+        row=self.row()
+        row['job']='fresh'
+        b.api=Mock(side_effect=[dict(status='paused',resumable=False),dict(resumable=False)])
+        b.refresh(row)
+        self.assertEqual(b.api.call_args.args[0],'/jobs/fresh/resume')
+        self.assertFalse(row.get('error'))
+
+    def test_rebuild_admission(self):
+        b=self.b
+        candidate=dict(id='next',model='m',base_url='here',is_active=False)
+        old=dict(candidate,id='old',is_active=True,base_url='gone')
+        for status,cancelling,other,take in [
+                ('running',True,None,False),('pausing',True,None,False),
+                ('cancelling',False,None,False),('failed',False,None,True),
+                ('paused',False,'paused',True),('running',False,'running',True),
+                *(('failed',False,x,False) for x in ('paused','running','queued','pausing','cancelling'))]:
+            with self.subTest(status=status,cancelling=cancelling,other=other):
+                b.state.pop('rebuild',None)
+                jobs=[dict(kind='embedding_rebuild',status=status,cancelling=cancelling,
+                           resumable=True,id='r',target_id='next')]
+                if other:
+                    jobs.append(dict(kind='source_build',id='s',status=other,target_id='physical'))
+                events=[]
+                def api(path,data=None,method=None):
+                    events.append(path)
+                    if path=='/embeddings':
+                        return [old,candidate] if events.count(path)==1 else [dict(candidate,is_active=True)]
+                    if path=='/jobs?limit=-1':
+                        if events.count(path)==1:
+                            return jobs
+                        return []
+                    if path=='/embeddings/activation-preflight':
+                        return {'has_knowledge':True}
+                    if path=='/embeddings/next/activate':
+                        return {'job_id':'fresh'}
+                    if path.endswith('/cancel'):
+                        return {}
+                    self.fail(path)
+                with patch.object(b,'api',api),patch.object(b,'track_rebuild') as track:
+                    b.activate('m','here',768)
+                track.assert_called_once_with('r' if take else 'fresh')
+                self.assertEqual('/jobs/r/cancel' in events,status=='failed' and bool(other))
+                self.assertEqual('/jobs/s/cancel' in events,bool(other) and other!='cancelling')
+                if not take:
+                    self.assertGreater(events.count('/jobs?limit=-1'),1)
+
+    def test_concurrency(self):
+        from embed import concurrency
+        for physical,limit,workers,expected in [(None,4,4,(1,1)),(2,4,2,(1,2)),(8,3,4,(1,3)),
+                                               (8,4,1,(1,4)),(4,4,2,(2,2)),(16,4,4,(4,1))]:
+            with patch('psutil.cpu_count',return_value=physical) as count,patch.dict(
+                    os.environ,RUBIK_EMBED_CORES=str(limit),RUBIK_EMBED_WORKERS=str(workers)):
+                self.assertEqual(concurrency(),expected)
+                count.assert_called_once_with(logical=False)
+
+    def test_queue_order(self):
+        import asyncio
+        from embed import InferenceQueue
+        async def run():
+            gate=threading.Event()
+            started=asyncio.Event()
+            loop=asyncio.get_running_loop()
+            seen=[]
+            model=Mock()
+            model.prepare=lambda t:(t,1)
+            def infer(t):
+                seen.append(t)
+                if t=='a':
+                    loop.call_soon_threadsafe(started.set)
+                    gate.wait(5)
+                return t
+            model.infer=infer
+            q=InferenceQueue(model)
+            worker=asyncio.create_task(q.worker())
+            try:
+                batch=asyncio.create_task(q.submit(['a','b','c']))
+                await asyncio.wait_for(started.wait(),3)
+                tasks=[asyncio.create_task(q.submit([t])) for t in ('x','y')]
+                await asyncio.sleep(0)
+                gate.set()
+                result=await asyncio.wait_for(asyncio.gather(batch,*tasks),5)
+                self.assertEqual(seen,['a','x','y','b','c'])
+                self.assertEqual(result[0],(['a','b','c'],3))
+            finally:
+                gate.set()
+                worker.cancel()
+                await asyncio.gather(worker,return_exceptions=True)
+        asyncio.run(run())
+
+    def test_conversion_temps(self):
+        dest=self.b.root/'x.sqlite'
+        temp=dest.with_name(dest.name+'.tmp')
+        leftovers=[Path(str(temp)+suffix) for suffix in ('','-journal','-wal','-shm')]
+        for file in leftovers:
+            file.write_bytes(b'partial')
+        convert(self.file,dest)
+        self.assertFalse(any(p.exists() for p in leftovers))
+        with closing(sqlite3.connect(dest)) as db:
+            self.assertEqual(db.execute('SELECT sum(amount) FROM orders').fetchone(),(110,))
+        keep=[dest,self.b.path,self.b.root/'.bridge.json.1.abc.tmp',self.b.root/'other.tmp']
+        for p in keep[2:]:
+            p.touch()
+        self.b.close()
+        leftovers += [self.b.root/('b'*32+'.tmp'+s) for s in ('','-journal','-wal','-shm')]
+        for p in leftovers:
+            p.touch()
+        with closing(Bridge()):
+            self.assertFalse(any(p.exists() for p in leftovers))
+            self.assertTrue(all(p.exists() for p in keep))
+
+    def test_switch_recovers_after_each_write(self):
+        # Stop between successive API writes and the local bookkeeping.
+        for interruption in ('cancel','create','activate','delete','submit',None):
+            with self.subTest(interruption=interruption):
+                b=self.b
+                b.state.pop('rebuild',None)
+                b.started.clear()
+                row=self.row()
+                row.update(engine_id='physical',error=BUILD_ERROR,retries=3)
+                entries=[dict(id='old',model='m',base_url='old',is_active=True)]
+                jobs=[dict(id='job',kind='source_build',status='failed',resumable=True,target_id='physical')]
+                calls=[]
+                def stop(point):
+                    calls.append(point)
+                    if point==interruption and calls.count(point)==1:
+                        raise InterruptedError
+
+                def api(path,data=None,method=None):
+                    if path.startswith('/jobs?'):
+                        return jobs.copy()
+                    if path=='/embeddings/activation-preflight':
+                        return dict(has_knowledge=True)
+                    if path=='/embeddings' and data is None:
+                        return entries.copy()
+                    if path=='/embeddings/old' and method=='PATCH':
+                        httpx.Response(400,json={'error':{'code':'validation_error'}},
+                                       request=httpx.Request('PATCH','http://localhost')).raise_for_status()
+                    elif path=='/jobs/job/cancel':
+                        self.assertEqual(json.loads(b.path.read_text('utf8'))['files'][next(iter(b.state['files']))]['replace_job'],'job')
+                        jobs[0].update(status='cancelled')
+                        stop('cancel')
+                    elif path=='/embeddings':
+                        entries.append(dict(id='new',model='m',base_url='here',is_active=False))
+                        stop('create')
+                        return entries[-1]
+                    elif path=='/embeddings/new/activate':
+                        self.assertEqual(data,{'rebuild':True})
+                        self.assertIn('rebuild',b.state)
+                        jobs.insert(0,dict(id='r',kind='embedding_rebuild',target_id='new',status='paused'))
+                        stop('activate')
+                        return dict(job_id='r')
+                    elif path=='/jobs/r':
+                        jobs[0]['status']='done'
+                        entries[0]['is_active']=False
+                        entries[1]['is_active']=True
+                        return jobs[0]
+                    elif path=='/embeddings/old' and method=='DELETE':
+                        entries.pop(0)
+                        stop('delete')
+                    elif path=='/sources/physical/rebuild':
+                        jobs.insert(0,dict(id='second',kind='source_build',status='queued',target_id='physical'))
+                        stop('submit')
+                        return dict(job_id='second')
+                    else:
+                        self.fail(path)
+                b.api=api
+                if interruption:
+                    with self.assertRaises(InterruptedError):
+                        b.activate('m','here',768)
+                    b.state=json.loads(b.path.read_text('utf8'))
+                    b.state.pop('rebuild',None)
+                b.activate('m','here',768)
+                b.activate('m','here',768)
+                self.assertEqual(calls,['cancel','create','activate','delete','submit'])
+                saved=next(iter(json.loads(b.path.read_text('utf8'))['files'].values()))
+                self.assertEqual((saved['job'],saved['retries'],saved.get('error')),('second',0,None))
+
+    def test_port_free_again_before_cancel(self):
+        row=self.row()
+        row.update(engine_id='physical',replace_job='job')
+        self.b.api=Mock(return_value=[dict(id='job',target_id='physical',status='running')])
+        self.b.replace_builds()
+        self.assertEqual(self.b.api.call_count,1)
+        self.assertNotIn('replace_job',row)
+        self.assertEqual(row['job'],'job')
+
+    def test_verified_resume_and_duplicates(self):
+        entries=[dict(id=i,model='m',base_url='old',is_active=i=='a') for i in 'abc']
+        self.b.api=Mock(side_effect=[entries,[dict(id='j',status='paused',kind='source_build')],{},{},entries,None,None])
+        self.b.activate('m','here',768)
+        calls=self.b.api.call_args_list
+        self.assertEqual(calls[2].args,('/embeddings/a',dict(base_url='here',verify_endpoint=True),'PATCH'))
+        self.assertEqual(calls[3].args[0],'/jobs/j/resume')
+        self.assertEqual([c.args[0] for c in calls if c.kwargs.get('method')=='DELETE'],
+                         ['/embeddings/b','/embeddings/c'])
+
+    @unittest.skipUnless(os.environ.get('RUBIK_WEIGHTS'),'RUBIK_WEIGHTS')
+    def test_failed_start_stops_services(self):
+        import socket
+        b=self.b
+        resources=[]
+        def fail():
+            resources.extend([b.relay.port,*b.children])
+            raise RuntimeError()
+        b.configure_chat=fail
+        self.fake_server()
+        self.assertTrue(b.available.wait(90))
+        self.assertEqual(len(resources),3)
+        self.assertTrue(b.failed)
+        self.assertFalse(b.children)
+        self.assertIsNone(b.relay)
+        for p in resources[1:]:
+            self.assertIsNotNone(p.poll())
+        with socket.socket() as sock:
+            self.assertNotEqual(sock.connect_ex(('127.0.0.1',resources[0])),0)
+        b.close()
+
+    @unittest.skipUnless(os.environ.get('RUBIK_WEIGHTS'),'RUBIK_WEIGHTS')
+    def test_independent_vectors(self):
+        import numpy as np
+        from embed import BGE
+        model=BGE(Path(os.environ['RUBIK_WEIGHTS']))
+        texts=['明细','订单的成交价'*100,'单价（元）']
+        singles=[model.encode([text]) for text in texts]
+        self.assertEqual(singles[1][1],512)
+        for order in ((0,1),(2,1,0),(0,2,1,1)):
+            vectors,n=model.encode([texts[i] for i in order])
+            self.assertEqual(n,sum(singles[i][1] for i in order))
+            self.assertTrue(np.allclose(vectors,np.vstack([singles[i][0] for i in order]),rtol=0,atol=1e-6))
+
+    def test_cancelled_rebuild_reactivation(self):
+        for pending, cancellations in ((True, 1), (False, 1), (False, 20), (True, 20)):
+            with self.subTest(pending=pending, cancellations=cancellations):
+                b=self.b
+                entry=dict(id='e',model='small',base_url='here',is_active=False)
+                seen=[]
+                def api(path,data=None,method=None):
+                    if path=='/embeddings':
+                        return [entry.copy()]
+                    if path.startswith('/jobs?'):
+                        if pending and not seen:
+                            return [dict(id='previous',kind='embedding_rebuild',target_id='e',status='running')]
+                        return []
+                    if path=='/embeddings/activation-preflight':
+                        return dict(has_knowledge=True)
+                    if path=='/embeddings/e/activate':
+                        return dict(job_id='new')
+                    if path in ('/jobs/new','/jobs/previous'):
+                        seen.append(path)
+                        if len(seen)>5:
+                            self.fail('unbounded reactivation')
+                        if len(seen)<=cancellations:
+                            return dict(status='cancelled')
+                        entry['is_active']=True
+                        return dict(status='done')
+                    self.fail(path)
+                with patch.object(b,'api',api):
+                    if cancellations>3:
+                        with self.assertRaisesRegex(RuntimeError,START_ERROR):
+                            b.activate('small','here',512)
+                        self.assertEqual(len(seen),4)
+                    else:
+                        b.activate('small','here',512)
+                        self.assertEqual(len(seen),2)
+                        self.assertTrue(entry['is_active'])
+                self.assertEqual(seen[0],'/jobs/previous' if pending else '/jobs/new')
+
+    def test_pause_preserves_failure_budget(self):
+        row=self.row()
+        job={'status':'paused'}
+        def api(path,*args):
+            if path.endswith('/resume-state'):
+                return dict(resumable=True)
+            return job
+        self.b.api=Mock(side_effect=api)
+        for _ in range(5):
+            self.b.refresh(row)
+        self.assertEqual(row['retries'],0)
+        job['status']='failed'
+        for count in range(1,4):
+            self.b.refresh(row)
+            self.assertEqual(row['retries'],count)
+            self.assertFalse(row.get('error'))
+        self.b.refresh(row)
+        self.assertEqual(row['error'],BUILD_ERROR)
+        self.assertEqual(sum(c.args[0].endswith('/resume') for c in self.b.api.call_args_list),8)
+
+    def test_smoke_imports(self):
+        import runpy, sys
+        from contextlib import redirect_stdout
+        from io import StringIO
+        path=Path(__file__).with_name('rubik.py')
+        with patch.object(sys,'argv',[str(path),'--sqlite-smoke']), \
+             patch.dict(sys.modules,{'psutil':None}):
+            with self.assertRaises(ImportError):
+                runpy.run_path(str(path),run_name='__main__')
+        with patch.object(sys,'argv',[str(path),'--sqlite-smoke']), \
+             patch('embed.BGE') as model,patch('embed.request_high_qos') as qos,redirect_stdout(StringIO()) as output:
+            runpy.run_path(str(path),run_name='__main__')
+            model.assert_not_called()
+            qos.assert_not_called()
+            self.assertIn('SQLite parse and execution (0,)',output.getvalue())
+
+    @unittest.skipUnless(os.name=='nt','Windows process policy')
+    def test_power_policy(self):
+        import ctypes, embed
+        from contextlib import redirect_stderr
+        from io import StringIO
+        for result in (None,0,1):
+            api=object() if result is None else Mock()
+            seen=[]
+            def record(handle,kind,ptr,size):
+                seen.append((kind,size,list((ctypes.c_uint32*3).from_address(ctypes.addressof(ptr._obj)))))
+                return result
+            if result is not None:
+                api.SetProcessInformation.side_effect=record
+            with patch.object(embed,'_kernel32',return_value=api), \
+                 patch.object(embed,'BGE') as model,patch('uvicorn.run') as run,patch('embed.FastAPI'), \
+                 redirect_stderr(StringIO()) as output:
+                model.side_effect=lambda *_:self.assertEqual(len(seen),int(result is not None))
+                embed.serve(30001,self.root,'test')
+                self.assertEqual(len(output.getvalue().strip().splitlines()),int(not result))
+                if result is not None:
+                    self.assertEqual(seen,[(4,12,[1,1,0])])
+                model.assert_called_once()
+                run.assert_called_once()
+
     def test_interrupted_rebuild(self):
         for status in ('paused','queued','running'):
-            replies=[[],dict(id='e',is_active=False),[dict(id='r',status=status,target_id='e')]]
+            entry=dict(id='e',model='small',base_url='http://localhost/v1',is_active=False)
+            replies=[[entry],[dict(id='r',kind='embedding_rebuild',status=status,target_id='e')]]
             if status=='paused':
                 replies.extend([dict(status='paused'),{}])
-            replies.append(dict(status='done',progress=100))
+            replies.extend([dict(status='done',progress=100),[dict(entry,is_active=True)]])
             self.b.api=Mock(side_effect=replies)
             self.b.activate('small','http://localhost/v1',512)
             paths=[x.args[0] for x in self.b.api.call_args_list]

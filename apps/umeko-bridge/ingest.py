@@ -8,7 +8,6 @@ import sqlite3
 from pathlib import Path
 from contextlib import contextmanager, closing
 from itertools import chain
-from uuid import uuid4
 
 import openpyxl
 
@@ -132,8 +131,14 @@ def records(rows):
             yield i, row
 
 
+def remove_temp(tmp):
+    for suffix in ('-journal', '-wal', '-shm', ''):
+        tmp.with_name(tmp.name + suffix).unlink(missing_ok=True)
+
+
 def convert(path: Path, dest: Path, progress=None):
-    tmp = dest.with_name(uuid4().hex + '.tmp')
+    tmp = dest.with_name(dest.name + '.tmp')
+    remove_temp(tmp)
     layout = {}
     used=set()
     csv_info = []
@@ -183,5 +188,5 @@ def convert(path: Path, dest: Path, progress=None):
             progress(30, 30)
         os.replace(tmp, dest)
     finally:
-        tmp.unlink(missing_ok=True)
+        remove_temp(tmp)
     return [row[0] for row in layout.values()]

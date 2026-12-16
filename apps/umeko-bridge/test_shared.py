@@ -53,14 +53,15 @@ class HostJob:
 
 
 @asynccontextmanager
-async def client(job,env,entry=None):
+async def client(job,env,entry=None,*,frozen=False,stderr=None):
     # Own the pipes so the host (not an SDK per-process job) controls /T
     # and JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. Use the official MCP codec.
     import anyio
     from mcp import ClientSession
     from mcp.client.stdio import _parse_line
-    proc=await asyncio.create_subprocess_exec(sys.executable,str(entry or Path(__file__).with_name('rubik.py')),env['RUBIK_HOME'],
-        env=env,stdin=-1,stdout=-1,creationflags=subprocess.CREATE_NO_WINDOW)
+    command=[str(entry)] if frozen else [sys.executable,str(entry or Path(__file__).with_name('rubik.py')),env['RUBIK_HOME']]
+    proc=await asyncio.create_subprocess_exec(*command,env=env,stdin=-1,stdout=-1,stderr=stderr,
+        creationflags=subprocess.CREATE_NO_WINDOW)
     if job:
         job.assign(proc.pid)
     sender,reader=anyio.create_memory_object_stream(32)

@@ -1,5 +1,7 @@
 """Offline release checks. Never use a provider credential or a live model."""
 import asyncio
+import io
+from contextlib import redirect_stderr
 import csv
 import gzip
 import http.client
@@ -14,7 +16,7 @@ import sys
 import threading
 import time
 import unittest
-from contextlib import closing, asynccontextmanager
+from contextlib import closing, asynccontextmanager, ExitStack
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -26,6 +28,7 @@ import psutil
 from cryptography.fernet import Fernet
 from mcp import types
 import shared
+import check_frozen
 import contract
 import rubik
 import relay
@@ -35,6 +38,103 @@ from ingest import convert
 
 
 class Checks(unittest.TestCase):
+    def test_windows_manifest(self):
+        import xml.etree.ElementTree as ET
+        spec=Path(__file__).with_name('rubik.spec')
+        manifest=spec.with_name('rubik.manifest')
+        tree=ET.parse(manifest)
+        prefix='http://schemas.microsoft.com/SMI/'
+        self.assertEqual(tree.findtext('.//{'+prefix+'2019/WindowsSettings}activeCodePage'),'UTF-8')
+        self.assertEqual(tree.findtext('.//{'+prefix+'2016/WindowsSettings}longPathAware'),'true')
+        level=tree.find('.//{urn:schemas-microsoft-com:asm.v3}requestedExecutionLevel')
+        self.assertEqual(level.get('level'),'asInvoker')
+        self.assertRegex(spec.read_text('utf8'),r'manifest\s*=\s*str\(root\s*/\s*"rubik\.manifest"\)')
+
+    def test_wheel_layout(self):
+        from importlib.metadata import version
+        self.assertEqual(rubik.MAX_HB_HOME_LENGTH,259-162-(len(rubik.HB_LAYOUT)+1))
+        layouts={'0.1.2.3':'v1'}
+        self.assertEqual(layouts[version('heavenbase')],rubik.HB_LAYOUT)
+        vendor=Path(__file__).resolve().parents[2]/'vendor'
+        for wheel in vendor.glob('heavenbase-*.whl'):
+            self.assertEqual(layouts[wheel.name.split('-')[1]],rubik.HB_LAYOUT)
+
+    def test_path_units_and_code_page(self):
+        base=Path(Path.cwd().anchor)/'short'
+        for key,n in [('RUBIK_HOME',104),('RUBIK_WEIGHTS',244),('RUBIK_HB_HOME',94),('RUBIK_EXPORT_DIR',200)]:
+            with patch('rubik.code_page',return_value=65001), redirect_stderr(io.StringIO()) as log:
+                exact=str(base)+'x'*(n-len(str(base))-2)+'😀'
+                self.assertTrue(rubik.checked_path(key,exact))
+                self.assertFalse(rubik.checked_path(key,exact+'a'))
+                self.assertIn(f'length={n+1} limit={n}',log.getvalue())
+        target='ctypes.windll.kernel32.GetACP' if os.name=='nt' else 'rubik.code_page'
+        with patch(target,return_value=936), redirect_stderr(io.StringIO()) as log:
+            for key in ('RUBIK_HOME','RUBIK_WEIGHTS','RUBIK_HB_HOME'):
+                self.assertFalse(rubik.checked_path(key,base/'中文'))
+            self.assertTrue(rubik.checked_path('RUBIK_EXPORT_DIR',base/'中文'))
+            self.assertEqual(log.getvalue().count('GetACP=936'),3)
+
+    def test_invalid_folder_never_starts(self):
+        from types import SimpleNamespace
+        root=Path(Path.cwd().anchor)/('r'+secrets.token_hex(4))
+        def sized(length):
+            return str(root/'q').ljust(length,'x')
+        ctx=SimpleNamespace(request_context=SimpleNamespace(request_id=42))
+        for key,size,reason in [('RUBIK_HOME',105,'length=105 limit=104'),
+                                ('RUBIK_WEIGHTS',245,'length=245 limit=244'),
+                                ('RUBIK_HB_HOME',95,'length=95 limit=94'),
+                                ('RUBIK_HOME',93,'RUBIK_HB_HOME: path too long, length=95 limit=94')]:
+            paths=dict(RUBIK_HOME=sized(26),RUBIK_WEIGHTS=sized(30),RUBIK_HB_HOME='' if size==93 else sized(32))
+            paths[key]=sized(size)
+            with patch.dict(os.environ,paths,RUBIK_CHAT_URL='http://localhost',RUBIK_CHAT_MODEL='fake',RUBIK_CHAT_KEY='local'), \
+                 patch.object(shared,'discover') as discover, patch('rubik.subprocess.Popen') as popen:
+                with redirect_stderr(io.StringIO()) as log:
+                    reply=asyncio.run(shared.proxy(ctx,'data_status',{}))
+                self.assertEqual(len(log.getvalue().splitlines()),1)
+                self.assertIn(reason,log.getvalue())
+                self.assertTrue(reply.is_error)
+                self.assertEqual(reply.content[0].text,rubik.START_ERROR)
+                discover.assert_not_called()
+                with redirect_stderr(io.StringIO()):
+                    asyncio.run(shared.daemon())
+                    bridge=rubik.Bridge()
+                    bridge.begin()
+                    bridge.close()
+                self.assertEqual(bridge.failed,rubik.START_ERROR)
+                popen.assert_not_called()
+                self.assertFalse(root.exists())
+        for blank in ('','   '):
+            with patch.dict(os.environ,RUBIK_HOME=sized(92),RUBIK_HB_HOME=blank,RUBIK_WEIGHTS=sized(30)):
+                self.assertEqual(rubik.resolve_homes().profile,Path(sized(92))/'h'/rubik.HB_LAYOUT)
+        with patch('pathlib.Path.resolve',side_effect=OSError),patch.object(shared,'discover') as discover, \
+             patch.dict(os.environ,RUBIK_CHAT_URL='http://localhost',RUBIK_CHAT_MODEL='fake',RUBIK_CHAT_KEY='local'):
+            self.assertTrue(asyncio.run(shared.proxy(ctx,'data_status',{})).is_error)
+            self.assertEqual(rubik.Bridge().failed,rubik.START_ERROR)
+            discover.assert_not_called()
+
+    def test_import_order(self):
+        code="""import asyncio,shared,sys
+from unittest.mock import patch
+async def main():
+    with patch.object(shared,'discover',side_effect=TimeoutError) as mock:
+        from types import SimpleNamespace
+        ctx=SimpleNamespace(request_context=SimpleNamespace(request_id=1))
+        reply=await shared.proxy(ctx,'data_status',{})
+        assert reply.is_error and mock.called
+    assert 'heavenbase' not in sys.modules
+asyncio.run(main())"""
+        root=Path(Path.cwd().anchor)/'short'
+        env=dict(os.environ,RUBIK_CHAT_URL='http://localhost',RUBIK_CHAT_MODEL='fake',RUBIK_CHAT_KEY='local',
+                 RUBIK_HOME=str(root),RUBIK_HB_HOME='',RUBIK_WEIGHTS=str(root/'weights'))
+        subprocess.run([sys.executable,'-c',code],cwd=Path(__file__).parent,env=env,check=True,
+                       creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        with patch.dict(os.environ,env),patch.object(shared,'Service',side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                asyncio.run(shared.daemon())
+            for key in ('HOME','USERPROFILE'):
+                self.assertEqual(Path(os.environ[key]),root/'h'/rubik.HB_LAYOUT)
+            self.assertEqual(rubik.resolve_homes().profile,root/'h'/rubik.HB_LAYOUT)
+
     def test_bypass(self):
         env={'no_proxy':'alpha,localhost','NO_PROXY':'Beta,ALPHA'}
         self.assertEqual(relay.bypass(env,True),{'NO_PROXY':'alpha,localhost,Beta,127.0.0.1,::1'})
@@ -62,7 +162,7 @@ class Checks(unittest.TestCase):
             self.assertNotEqual(occupied.getsockname(),free.getsockname())
         newer=dict(shared.identity(),version='0.2.0')
         self.assertTrue(shared.compatible(newer,shared.identity()))
-        for field in ('model','weights'):
+        for field in ('model','weights','hb_root'):
             self.assertFalse(shared.compatible(newer,dict(shared.identity(),**{field:'other'})))
         ranks=[shared.rank(dict(version=v)) for v in ('0.1.0-rc1','0.1.0','0.2.0-rc1')]
         self.assertLess(ranks[0],ranks[1])
@@ -72,6 +172,56 @@ class Checks(unittest.TestCase):
         self.assertTrue(shared.compatible(latest,shared.identity()))
         self.assertFalse(shared.compatible(shared.identity(),latest))
         self.assertFalse(shared.compatible(shared.identity(),dict(shared.identity(),model='other')))
+
+    def test_home_versions(self):
+        old=shared.identity()
+        root=rubik.resolve_homes().hb_root
+        self.assertEqual(old.get('hb_root'),str(root))
+        newer=dict(old,version='0.2.0',hb_home=str(root/'v2'))
+        self.assertTrue(shared.compatible(newer,old))
+        self.assertFalse(shared.compatible(old,newer))
+        self.assertFalse(shared.compatible(dict(old,hb_home=newer['hb_home']),old))
+        for info in (old,newer):
+            self.assertFalse(shared.compatible(dict(info,hb_root='different'),old))
+            self.assertFalse(shared.compatible({k:v for k,v in info.items() if k!='hb_root'},old))
+        changed={k:v.swapcase() if k in ('weights','hb_root','hb_home','interpreter','executable')
+                 else v for k,v in old.items()}
+        self.assertEqual(shared.compatible(changed,old),os.name=='nt')
+        self.assertFalse(shared.compatible(dict(old,model=old['model'].swapcase()),old))
+
+    def test_launcher_failure(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            homes=rubik.Homes(Path(root),Path(root)/'h')
+            # The caller has resolved homes but the trampoline rejects its environment.
+            with patch.dict(os.environ,RUBIK_WEIGHTS='w'*245), \
+                 patch.object(shared,'time',wraps=time) as clock:
+                clock.sleep.side_effect=AssertionError('waited for daemon')
+                start=time.monotonic()
+                with self.assertRaises(RuntimeError):
+                    shared.discover(start+60,homes)
+                elapsed=time.monotonic()-start
+                clock.sleep.assert_not_called()
+                self.assertLess(elapsed,15)
+                print('discovery rejected in seconds',round(elapsed,3))
+                self.assertFalse((homes.root/'service.json').exists())
+                with patch.object(sys,'argv',['rubik','launch-daemon']),redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as error:
+                        shared.main()
+                    self.assertEqual(error.exception.code,1)
+
+    def test_closed_host_does_not_mask_failure(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            descriptor=Path(root)/'service.json'
+            for data in ('{}','{','{"pid":123}'):
+                descriptor.write_text(data,'utf8')
+                with self.subTest(data=data), patch.object(check_frozen,'HostJob') as job, \
+                     patch.object(psutil,'Process',side_effect=psutil.NoSuchProcess(123)):
+                    with self.assertRaisesRegex(RuntimeError,'original'):
+                        with check_frozen.host_job(Path(root)):
+                            raise RuntimeError('original')
+                    job.return_value.close.assert_called_once()
 
     def test_missing_chat(self):
         with patch.dict(os.environ,{'RUBIK_CHAT_URL':''}),patch.object(shared,'discover') as discover:
@@ -84,11 +234,11 @@ class Checks(unittest.TestCase):
         import base64
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
-        async def check(failure,folder):
+        async def check(failure,folder,name='ask'):
             now=[10]
             deadlines=[]
             exports=[]
-            def discover(until):
+            def discover(until,homes):
                 deadlines.append(until)
                 if failure=='timeout':
                     raise TimeoutError
@@ -113,11 +263,22 @@ class Checks(unittest.TestCase):
                  patch.object(shared,'time',SimpleNamespace(monotonic=lambda:now[0])), \
                  patch.object(shared,'discover',discover),patch('mcp.ClientSession',session), \
                  patch('mcp.client.streamable_http.streamable_http_client',transport):
-                result=await shared.proxy(ctx,'ask',{})
+                result=await shared.proxy(ctx,name,{})
             self.assertEqual(result.is_error,failure=='timeout')
             self.assertEqual(deadlines,[70] if failure=='timeout' else [70,270])
             if exports:
-                self.assertEqual(exports,[os.path.abspath('导出') if folder.strip() else '']*2)
+                expected=str(Path('导出').resolve()) if name=='ask' and folder.strip() and len(folder)<200 else ''
+                self.assertEqual(exports,[expected]*2)
+        long=str(Path.cwd() / ('z'*200))
+        with redirect_stderr(io.StringIO()) as log:
+            asyncio.run(check('reply',long))
+        self.assertEqual(log.getvalue().count('limit=200'),1)
+        for name in ('data_status','list_data','add_data_file'):
+            with self.subTest(name=name),redirect_stderr(io.StringIO()) as log:
+                asyncio.run(check('reply',long,name))
+                asyncio.run(check('reply',' 导出 ',name))
+                self.assertNotIn('RUBIK_EXPORT_DIR',log.getvalue())
+        self.assertFalse(Path(long).exists())
         for mode,folder in [('timeout',''),('disconnect',' 导出 '),('reply',''),('reply','  ')]:
             with self.subTest(mode=mode,folder=folder):
                 asyncio.run(check(mode,folder))
@@ -288,6 +449,94 @@ class Integration(test_shared.SharedTests):
 
     async def settled(self):
         await until(lambda: not dbrows(self.home,"SELECT 1 FROM runs WHERE status='running' UNION SELECT 1 FROM run_events WHERE type='done' AND json_extract(payload_json,'$.auxiliary_pending')=1"),45)
+
+    def test_resume_rebinds_chat(self):
+        asyncio.run(self.reopen_during_profile('chat'))
+
+    def test_resume_replaces_embedding(self):
+        asyncio.run(self.reopen_during_profile('embedding'))
+
+    async def reopen_during_profile(self, taken):
+        first,second=self.fake(),self.fake()
+        reached=threading.Event()
+        release=threading.Event()
+        record=first.record
+
+        accepted = set()
+        repeated = set()
+        second_record = second.record
+
+        def targets(request):
+            text = request['messages'][-1]['content']
+            if 'allowed_evidence' in text and text.lstrip().startswith('{'):
+                return set(json.loads(text).get('targets', {}))
+            return set()
+
+        def observe(request,auth):
+            second_record(request,auth)
+            repeated.update(accepted.intersection(targets(request)))
+
+        second.record = observe
+
+        def hold(request,auth):
+            record(request,auth)
+            ids = targets(request)
+            if ids and taken=='chat' and not accepted:
+                accepted.update(ids)
+                return
+            if ids:
+                reached.set()
+                release.wait(45)
+
+        first.record=hold
+        with closing(HostJob()) as creator, closing(HostJob()) as peer:
+            async with client(peer,self.env(second,'new')) as b:
+                try:
+                    async with client(creator,self.env(first,'one')) as a:
+                        await self.call(a,'add_data_file',path=str(self.file))
+                        self.assertTrue(await asyncio.to_thread(reached.wait,35))
+                        if taken=='chat':
+                            path=next((self.home/'data/knowledge').glob('*/build-cache.sqlite'))
+                            def saved():
+                                with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+                                    return db.execute('SELECT COUNT(*) FROM selections').fetchone()[0]
+                            self.assertTrue(accepted)
+                            await until(lambda: saved()>=len(accepted))
+                        old=[urlsplit(dbrows(self.home,'SELECT base_url FROM '+name)[0][0]).port
+                             for name in (taken+'_models',)]
+                        group=self.processes()
+                        creator.close()
+                    await self.gone(group)
+                finally:
+                    release.set()
+                initial=len(first.calls)
+                hits=[]
+                class Occupied(BaseHTTPRequestHandler):
+                    def log_message(self,*args):
+                        pass
+                    def do_POST(self):
+                        hits.append(self.server.server_port)
+                        self.send_error(404)
+
+                with ExitStack() as stack:
+                    for port in old:
+                        server=stack.enter_context(ThreadingHTTPServer(('127.0.0.1',port),Occupied))
+                        threading.Thread(target=server.serve_forever,daemon=True).start()
+                        stack.callback(server.shutdown)
+                    await self.ready(b)
+                    self.assertFalse(hits)
+                    self.assertEqual(initial,len(first.calls))
+                    self.assertTrue(second.calls)
+                    self.assertTrue(all(model=='new' and valid for model,valid,*_ in second.calls))
+                    jobs=dbrows(self.home,"SELECT status,restarts FROM jobs WHERE kind='source_build' ORDER BY rowid")
+                    if taken=='chat':
+                        self.assertFalse(repeated)
+                        self.assertEqual(jobs,[('done',1)])
+                    else:
+                        self.assertEqual([j[0] for j in jobs],['cancelled','done'])
+                        self.assertEqual(dbrows(self.home,'SELECT is_active FROM embedding_models'),[(1,)])
+                    self.assertFalse(dbrows(self.home,"SELECT 1 FROM job_events WHERE payload_json LIKE '%description_pending_rewrite%' OR payload_json LIKE '%profile_configuration_stop%'"))
+                    await self.ask(b,'new')
 
     def test_sessions(self):
         asyncio.run(self.sessions())
@@ -586,6 +835,17 @@ class Integration(test_shared.SharedTests):
                     finally:
                         server.shutdown()
 
+    def test_engine_routes(self):
+        async def check():
+            async with self.start(dict(self.env(self.fake(),'one'),RUBIK_HB_HOME='')) as c:
+                await self.status(c)
+                check_frozen.check_homes(self.home,self.home/'h')
+                status=check_frozen.engine_status(self.home)
+                print('authenticated engine GET',status,flush=True)
+                self.assertEqual(status,{'/console':404,'/console/':404,
+                                         '/console/api/status':404,'/console/api/config/meta':404,'/v1/health':200})
+        asyncio.run(check())
+
     def test_exit_and_multiple_homes(self):
         async def check():
             fake=self.fake()
@@ -618,11 +878,25 @@ class Integration(test_shared.SharedTests):
                 await self.status(a)
                 self.assertNotEqual(self.info()['pid'],info['pid'])
                 self.assertIsNone((await self.status(b))['file'])
+                current=self.info()
+                new_root=self.root/'second-hb'
+                async with self.start(dict(env,RUBIK_HB_HOME=str(new_root))) as changed:
+                    await self.status(changed)
+                    self.assertNotEqual(self.info()['pid'],current['pid'])
+                    check_frozen.check_homes(self.home,new_root)
+                    self.assertEqual(Path(self.info()['hb_root']),new_root.resolve())
+                    self.assertEqual(Path(self.info()['hb_home']),new_root.resolve()/rubik.HB_LAYOUT)
+                    self.assertTrue((new_root/rubik.HB_LAYOUT/'.heavenbase/system.db').exists())
+                    report=self.endpoint('/health').json()
+                    self.assertEqual(report['max_home_length'],104)
+                    self.assertEqual(report['max_hb_home_length'],94)
+                    self.assertEqual(report['code_page'],rubik.code_page())
         asyncio.run(check())
 
 
 @unittest.skipUnless(os.name=='nt' and os.environ.get('FAKE_CHAT') and os.environ.get('RUBIK_WEIGHTS'),'scripted fixtures')
 class Scripted(Integration):
+    test_engine_routes=test_resume_rebinds_chat=test_resume_replaces_embedding=None
     test_bad_url_then_long_retry=None
     test_proxy=test_sessions=test_failed_build=test_exit_and_multiple_homes=None
 
@@ -667,7 +941,11 @@ class Scripted(Integration):
             async with self.start(env) as c:
                 pending=asyncio.create_task(self.status(c))
                 await until(self.path.exists)
-                versions=self.endpoint('/health').json()['versions']
+                health=self.endpoint('/health').json()
+                self.assertEqual(health['max_home_length'],104)
+                self.assertEqual(health['max_hb_home_length'],94)
+                self.assertEqual(health['code_page'],rubik.code_page())
+                versions=health['versions']
                 self.assertIsNone(versions['engine'])
                 self.assertIsNone(versions['schema'])
                 await pending

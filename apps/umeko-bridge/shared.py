@@ -19,9 +19,8 @@ from typing import Annotated
 from filelock import FileLock
 
 from rubik import Bridge, BUSY, WAITING, START_ERROR, choose_port, save
+from rubik import MAX_HOME_LENGTH, MAX_HB_HOME_LENGTH, code_page, checked_path, resolve_homes, weights_path
 
-ROOT = Path(os.environ.get('RUBIK_HOME', Path.home()/'.umeko-rubik')).resolve()
-DESCRIPTOR = ROOT/'service.json'
 inflight=set()
 cancelled=set()
 CHAT = ('URL','KEY','MODEL')
@@ -33,36 +32,38 @@ def executable():
     return Path(__file__).with_name('rubik.py').resolve()
 
 
-def identity():
+def identity(homes=None):
+    homes=homes or resolve_homes()
     exe=executable()
     from contract import VERSION
-    return dict(version=VERSION,executable=str(exe),mtime=exe.stat().st_mtime_ns,
+    return dict(version=VERSION,hb_root=str(homes.hb_root),hb_home=str(homes.profile),
+                executable=str(exe),mtime=exe.stat().st_mtime_ns,
                 interpreter=sys.executable,
                 service_mtime=None if getattr(sys,'frozen',False) else Path(__file__).stat().st_mtime_ns,
-                weights=str(Path(os.environ.get('RUBIK_WEIGHTS',Path(sys.executable).parent/'weights')).resolve()),
+                weights=str(weights_path().resolve()),
                 model=os.environ.get('RUBIK_EMBED_MODEL','bge-small-zh-v1.5'))
 
 
-def launch(role):
+def launch(role,homes):
     cmd=[sys.executable]
     if not getattr(sys,'frozen',False):
         cmd.append(str(executable()))
     env={k:v for k,v in os.environ.items() if not k.startswith('RUBIK_CHAT_')}
-    env['RUBIK_HOME']=str(ROOT)
+    homes.apply(env)
     env=bypass(env)
     flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
     if role=='daemon' and os.name=='nt':
         flags |= 0x00000008 | subprocess.CREATE_NEW_PROCESS_GROUP  # DETACHED_PROCESS
-    proc=subprocess.Popen(cmd+[role,str(ROOT)],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+    proc=subprocess.Popen(cmd+[role,str(homes.root)],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL,close_fds=True,creationflags=flags,
                           start_new_session=os.name!='nt' and role=='daemon')
     if role=='launch-daemon' and proc.wait(timeout=15):
         raise RuntimeError
 
 
-def descriptor():
+def descriptor(root):
     try:
-        info=json.loads(DESCRIPTOR.read_text('utf8'))
+        info=json.loads((root/'service.json').read_text('utf8'))
         if not (30000<=info['port']<40000 and info['pid']>0 and info['token']):
             return None
         return info
@@ -96,20 +97,25 @@ def rank(info):
 
 
 def compatible(info,expected):
-    if any(info.get(k)!=expected.get(k) for k in ('weights','model')):
+    def same_path(key):
+        value=info.get(key)
+        return isinstance(value,str) and bool(value) and os.path.normcase(value)==os.path.normcase(expected[key])
+
+    if info.get('model')!=expected['model'] or not same_path('weights') or not same_path('hb_root'):
         return False
+    # A newer service owns the layout decision for the same host root.
     if rank(info)>rank(expected):
         return True
-    return rank(info)==rank(expected) and all(info.get(k)==expected.get(k)
-            for k in ('executable','interpreter'))
+    return rank(info)==rank(expected) and all(same_path(k) for k in ('hb_home','executable','interpreter'))
 
 
-def discover(until):
-    ROOT.mkdir(parents=True,exist_ok=True)
-    expected=identity()
+def discover(until,homes):
+    root=homes.root
+    root.mkdir(parents=True,exist_ok=True)
+    expected=identity(homes)
     with httpx.Client(timeout=2,trust_env=False) as client:
         while time.monotonic()<until:
-            info=descriptor()
+            info=descriptor(root)
             live=health(client,info)
             if live:
                 if not live.get('exiting'):
@@ -121,12 +127,12 @@ def discover(until):
                         pass
                 time.sleep(.15)
                 continue
-            with FileLock(ROOT/'start.lock',timeout=max(0,until-time.monotonic())):
-                if health(client,descriptor()):
+            with FileLock(root/'start.lock',timeout=max(0,until-time.monotonic())):
+                if health(client,descriptor(root)):
                     continue
-                launch('launch-daemon')
+                launch('launch-daemon',homes)
                 while time.monotonic()<until:
-                    if health(client,descriptor()):
+                    if health(client,descriptor(root)):
                         break
                     time.sleep(.1)
         raise TimeoutError
@@ -186,6 +192,12 @@ async def proxy(ctx,name,args):
         validate_url(os.environ['RUBIK_CHAT_URL'])
     except (ValueError,httpx.InvalidURL):
         return error(name)
+    homes=resolve_homes()
+    if homes is None:
+        return error(name)
+    folder=os.environ.get('RUBIK_EXPORT_DIR','').strip() if name=='ask' else ''
+    if folder:
+        folder=str(checked_path('RUBIK_EXPORT_DIR',folder) or '')
     call_id=secrets.token_urlsafe()
     info=None
     rid=ctx.request_context.request_id
@@ -194,7 +206,7 @@ async def proxy(ctx,name,args):
         for attempt in range(2):
             connected=False
             try:
-                discovery=asyncio.create_task(asyncio.to_thread(discover,time.monotonic()+60))
+                discovery=asyncio.create_task(asyncio.to_thread(discover,time.monotonic()+60,homes))
                 while not (await asyncio.wait({discovery},timeout=.25))[0]:
                     await notice(ctx,0,BUSY)
                     await asyncio.wait({discovery},timeout=4)
@@ -204,8 +216,7 @@ async def proxy(ctx,name,args):
                 h['X-Rubik-Call-Id']=call_id
                 for field in CHAT:
                     h['X-Rubik-'+field]=base64.b64encode(os.environ['RUBIK_CHAT_'+field].encode()).decode()
-                folder=os.environ.get('RUBIK_EXPORT_DIR','').strip()
-                h['X-Rubik-Export-Dir']=base64.b64encode((os.path.abspath(folder) if folder else '').encode()).decode()
+                h['X-Rubik-Export-Dir']=base64.b64encode(folder.encode()).decode()
                 async with httpx2.AsyncClient(headers=h,trust_env=False,timeout=None) as http:
                     async with streamable_http_client(address(info)+'/mcp',http_client=http) as streams:
                         async with ClientSession(streams[0],streams[1]) as session:
@@ -398,6 +409,12 @@ class Service:
 
 
 async def daemon():
+    homes=resolve_homes()
+    if homes is None:
+        return
+    homes.apply(os.environ)
+    root=homes.root
+    descriptor_file=root/'service.json'
     import uvicorn
     from starlette.responses import JSONResponse
     from starlette.requests import Request
@@ -414,7 +431,9 @@ async def daemon():
         elif request.url.path=='/health' and request.method=='GET':
             exiting=service.dead() or service.retiring or server.should_exit
             response=JSONResponse(dict(pid=info['pid'],started=info['started'],exiting=exiting,
-                versions=versions(ROOT,service.bridge)))
+                max_home_length=MAX_HOME_LENGTH,max_hb_home_length=MAX_HB_HOME_LENGTH,
+                code_page=code_page(),endpoint_checks=getattr(service.bridge,"endpoint_checks",0),
+                versions=versions(root,service.bridge)))
         elif request.url.path=='/retire' and request.method=='POST':
             service.retiring=True
             response=JSONResponse({},202)
@@ -427,14 +446,14 @@ async def daemon():
             return await service.handle_http(app,request,scope,receive,send)
         await response(scope,receive,send)
 
-    ROOT.mkdir(parents=True,exist_ok=True)
-    with FileLock(ROOT/'bridge.lock',timeout=55):
-        with FileLock(ROOT/'publish.lock',timeout=10):
+    root.mkdir(parents=True,exist_ok=True)
+    with FileLock(root/'bridge.lock',timeout=55):
+        with FileLock(root/'publish.lock',timeout=10):
             with httpx.Client(timeout=2,trust_env=False) as client:
-                if health(client,descriptor()):
+                if health(client,descriptor(root)):
                     return
             sock=bind()
-            info=dict(identity(),token=secrets.token_urlsafe(32),pid=os.getpid(),
+            info=dict(identity(homes),token=secrets.token_urlsafe(32),pid=os.getpid(),
                       started=time.time(),port=sock.getsockname()[1])
             server=uvicorn.Server(uvicorn.Config(authorized,log_level='critical',access_log=False,
                                                 timeout_graceful_shutdown=2))
@@ -444,16 +463,16 @@ async def daemon():
                     return await task
                 await asyncio.sleep(.02)
             service.last=time.monotonic()
-            save(DESCRIPTOR,info)
+            save(descriptor_file,info)
         watch=asyncio.create_task(service.idle_watch(server))
         try:
             await task
         finally:
             watch.cancel()
             try:
-                with FileLock(ROOT/'publish.lock'):
-                    if descriptor()==info:
-                        DESCRIPTOR.unlink(missing_ok=True)
+                with FileLock(root/'publish.lock'):
+                    if descriptor(root)==info:
+                        descriptor_file.unlink(missing_ok=True)
             finally:
                 if service.bridge:
                     service.bridge.close()
@@ -487,7 +506,10 @@ def stdio():
 
 def main():
     if sys.argv[1:2]==['launch-daemon']:
-        launch('daemon')
+        homes=resolve_homes()
+        if homes is None:
+            raise SystemExit(1)
+        launch('daemon',homes)
     elif sys.argv[1:2]==['daemon']:
         asyncio.run(daemon())
     else:
