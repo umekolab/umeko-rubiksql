@@ -17,6 +17,7 @@ version = src / "rubik_engine" / ".build_version"
 if version.is_file():
     datas.append((str(version), "rubik_engine"))
 a = Analysis([str(root / "rubik.py")], pathex=[str(src), str(root)],
+             runtime_hooks=[str(root / "win_platform.py")],
              hiddenimports=sorted(set(hidden + ["shared","psutil","contract","relay","socksio","cryptography.fernet","ingest","embed","mcp.client.streamable_http",
                 "mcp.server.streamable_http","uvicorn.lifespan.on","uvicorn.protocols.http.h11_impl"])), datas=datas, binaries=binaries)
 pyz = PYZ(a.pure)

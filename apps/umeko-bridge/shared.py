@@ -48,9 +48,7 @@ def launch(role,homes):
     cmd=[sys.executable]
     if not getattr(sys,'frozen',False):
         cmd.append(str(executable()))
-    env={k:v for k,v in os.environ.items() if not k.startswith('RUBIK_CHAT_')}
-    homes.apply(env)
-    env=bypass(env)
+    env=bypass(homes.child_env())
     flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
     if role=='daemon' and os.name=='nt':
         flags |= 0x00000008 | subprocess.CREATE_NEW_PROCESS_GROUP  # DETACHED_PROCESS

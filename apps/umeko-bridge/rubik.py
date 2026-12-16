@@ -1,4 +1,8 @@
 """Shared data bridge and process entry points."""
+import sys
+if sys.platform == 'win32' and not getattr(sys, 'frozen', False):
+    import win_platform  # Frozen builds install this as a runtime hook.
+
 import os
 os.environ['PYTHON_DOTENV_DISABLED'] = '1'
 import json
@@ -13,7 +17,6 @@ from concurrent.futures import ThreadPoolExecutor
 import secrets
 import socket
 import subprocess
-import sys
 import threading
 import time
 from uuid import uuid4
@@ -80,6 +83,12 @@ def checked_path(name, path):
     return None
 
 
+def _set_child_path(env):
+    if os.name == 'nt':
+        root = os.environ['SystemRoot']
+        env['PATH'] = os.pathsep.join((os.path.join(root, 'System32'), root))
+
+
 class Homes(NamedTuple):
     root: Path
     hb_root: Path
@@ -87,6 +96,12 @@ class Homes(NamedTuple):
     @property
     def profile(self):
         return self.hb_root / HB_LAYOUT
+
+    def child_env(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith('RUBIK_CHAT_')}
+        self.apply(env)
+        _set_child_path(env)
+        return env
 
     def apply(self, env):
         env.update(RUBIK_HOME=str(self.root), RUBIK_HB_HOME=str(self.hb_root),
@@ -232,8 +247,7 @@ class Bridge:
         command = [sys.executable]
         if not getattr(sys, 'frozen', False):
             command.append(str(Path(__file__).resolve()))
-        env = {k:v for k,v in os.environ.items() if not k.startswith('RUBIK_CHAT_')}
-        self.homes.apply(env)
+        env = self.homes.child_env()
         # Invoke the real interpreter, not the Windows venv redirector.
         # The Popen handle then belongs to the actual worker.
         if os.name=='nt' and not getattr(sys,'frozen',False) and sys.prefix!=sys.base_prefix:
@@ -967,6 +981,9 @@ class Bridge:
 
 if __name__ == '__main__':
     multiprocessing.freeze_support()
+    # PyInstaller adds pywin32_system32 to PATH during bootstrap.
+    if len(sys.argv) > 1 and sys.argv[1] in ('launch-daemon', 'daemon', 'engine', 'embed'):
+        _set_child_path(os.environ)
     if sys.argv[1:2] == ['--sqlite-smoke']:
         import psutil
         import embed
