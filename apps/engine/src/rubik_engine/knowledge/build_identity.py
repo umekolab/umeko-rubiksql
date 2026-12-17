@@ -1,5 +1,6 @@
 """Direct build configuration identity, retaining targets but never credentials."""
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import asdict
 import re
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
@@ -67,7 +68,23 @@ def _public(value, *, field: str = ""):
 def source_configuration(spec, options) -> dict:
     # Traverse every spec field instead of a target whitelist, so new public
     # fields remain part of identity. Lists match JSON checkpoint decoding.
-    return {"spec": _public(asdict(spec)), "options": _public(options)}
+    # The chat model is a live per-source routing binding. It can be rebound
+    # after a daemon restart while a build checkpoint remains valid. All source
+    # and build options still participate in identity checks.
+    public_options = dict(options or {})
+    public_options.pop("chat_model_id", None)
+    return {"spec": _public(asdict(spec)), "options": _public(public_options)}
+
+
+def _without_live_chat_binding(value):
+    """Canonicalize pre-rc3 checkpoints without weakening build validation."""
+    result = deepcopy(value)
+    if not isinstance(result, dict):
+        return result
+    source_spec = result.get("source_spec")
+    if isinstance(source_spec, dict) and isinstance(source_spec.get("options"), dict):
+        source_spec["options"].pop("chat_model_id", None)
+    return result
 
 
 def require_matching_configuration(checkpoint, identity) -> None:
@@ -75,8 +92,10 @@ def require_matching_configuration(checkpoint, identity) -> None:
     # Legacy records cannot establish the target that produced saved work.
     # options/version alone are normal pre-build setup and do not imply progress.
     previous = original is not None or checkpoint.get("identity") is not None or checkpoint.get("state") is not None
-    if previous and (not isinstance(original, dict)
-                     or original.get("configuration_version") != CONFIGURATION_VERSION
-                     or "source_spec" not in original or original != identity):
+    compared_original = _without_live_chat_binding(original) if isinstance(original, dict) else original
+    compared_identity = _without_live_chat_binding(identity)
+    if previous and (not isinstance(compared_original, dict)
+                     or compared_original.get("configuration_version") != CONFIGURATION_VERSION
+                     or "source_spec" not in compared_original or compared_original != compared_identity):
         raise ValueError(CONFIGURATION_CHANGED)
     checkpoint.set("configuration", identity)

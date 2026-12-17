@@ -13,6 +13,12 @@ if sys.platform == 'win32' and not getattr(sys, 'frozen', False):
     import win_platform  # Frozen builds install this as a runtime hook.
 
 os.environ['PYTHON_DOTENV_DISABLED'] = '1'
+if (__name__ == '__main__' and os.environ.get('RUBIK_SHARED_MODE') == '1'
+        and (len(sys.argv) == 1 or sys.argv[1] not in
+             ('daemon', 'launch-daemon', 'engine', 'embed', '--sqlite-smoke', '--multiprocessing-fork'))):
+    from slim_stdio import main
+    raise SystemExit(main())
+
 import json
 import logging
 import multiprocessing
@@ -361,6 +367,9 @@ class Bridge:
         self.token = secrets.token_urlsafe(32)
         self.closing = threading.Event()
         self.importing = set()
+        # Excel decoding is Python-heavy. Bound competing decoders so the
+        # daemon can continue servicing health and MCP requests during imports.
+        self.conversions = threading.BoundedSemaphore(2)
         self.worker = self.boot = None
         self.role_children = {}
         groups = [self.state, *self.state['sessions'].values()]
@@ -975,7 +984,10 @@ class Bridge:
             from ingest import convert
             sqlite = self.root / row['db']
             start = time.perf_counter()
-            tables = convert(file, sqlite, progress)
+            with self.conversions:
+                if self.closing.is_set():
+                    return
+                tables = convert(file, sqlite, progress)
             converted=True
             seconds = time.perf_counter()-start
             print(f'import_s={seconds:.3f} tables={len(tables)}', file=sys.stderr)
@@ -1254,7 +1266,7 @@ class Bridge:
             # query still starts the embedding worker for this active session.
             relay = self.relay
             if relay is not None:
-                proc = relay.embed_proc
+                proc = relay.query_activity(1)
                 if proc is None or proc.poll() is not None:
                     self.http.get(relay.embed_endpoint()+'/models',
                                   headers={'Authorization':'Bearer '+relay.embed_token},
@@ -1264,6 +1276,8 @@ class Bridge:
             print('run failed',type(exc).__name__,file=sys.stderr)
             return dict(status=ASK_ERROR)
         finally:
+            if relay is not None:
+                relay.query_activity(-1)
             with self.mutex:
                 self.pins[sid]-=1
 

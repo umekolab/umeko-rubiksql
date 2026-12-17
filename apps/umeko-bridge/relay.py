@@ -155,6 +155,14 @@ class Relay:
                 raise RuntimeError('Relay startup failed')
             self.thread.join(.01)
 
+    def query_activity(self, change):
+        # A query may finish without requesting vectors. Keep the worker
+        # available for the whole query and start its idle timer at completion.
+        with self._state_lock:
+            self.embed_inflight += change
+            self.last_embed_at = time.monotonic()
+            return self.embed_proc
+
     def set_embed_busy_checker(self, checker):
         """Install a cheap callback returning whether engine work is active."""
         self.embed_busy_checker=checker
@@ -313,15 +321,6 @@ class Relay:
         if is_embed:
             if req.method not in ('GET','POST') or req.url.path not in ('/embed/v1/embeddings','/embed/v1/models'):
                 return await Response(status_code=404)(scope,receive,send)
-            if req.url.path.endswith('/models'):
-                await self._wake_embed()
-                base=f'http://127.0.0.1:{self.embed_port}' if self.embed_port else None
-                if not base:
-                    return await Response(status_code=502)(scope,receive,send)
-                async with httpx.AsyncClient(timeout=None,trust_env=False) as client:
-                    response=await client.get(base+'/v1/models')
-                return await Response(content=response.content,status_code=response.status_code,
-                                      media_type='application/json')(scope,receive,send)
             return await self._forward_embed(req,receive,send)
         with self._state_lock:
             route=self.routes.get(req.url.path)

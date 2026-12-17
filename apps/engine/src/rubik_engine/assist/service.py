@@ -151,6 +151,9 @@ class AssistService:
         if self._refreshing and self._refreshing[0] == source_id:
             # Closing the SQL limiter alone leaves model requests in flight.
             # Cancel only the current generation. The queue worker stays alive.
+            if self._limiter is not None:
+                self._limiter.stopped.set()
+                self._limiter._interrupt()
             if self._generation_task is not None:
                 self._generation_task.cancel()
             removed = True

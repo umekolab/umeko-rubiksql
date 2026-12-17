@@ -716,6 +716,22 @@ class RunService:
                 self.cancel(run_id)
             except NotFound:
                 pass
+        # Optional wording and result-save owners deliberately outlive a
+        # foreground answer during normal operation.  A project purge has a
+        # stronger ownership boundary, so request cancellation of those
+        # private tasks as well. Their ``finally`` blocks still close scopes
+        # and settle storage through the existing shielded cleanup path.
+        with self._lock:
+            owned_tasks = [
+                value[2] for rid, value in getattr(self, "_auxiliary", {}).items()
+                if rid in run_ids
+            ] + [
+                value[2] for rid, value in getattr(self, "_result_saves", {}).items()
+                if rid in run_ids
+            ]
+        for task in owned_tasks:
+            if isinstance(task, asyncio.Task) and not task.done():
+                task.cancel()
         deadline = asyncio.get_running_loop().time() + max(0.0, timeout)
         while True:
             with self._lock:

@@ -437,6 +437,12 @@ class KnowledgeWorkspace:
                         from .chroma_persist import reset_chroma_system
 
                         _live_workspaces.pop(directory, None)
+                        # HB release() unregisters the facade but leaves its
+                        # SQLAlchemy pool alive. Close the directory-specific
+                        # pool once the final facade has left, before rmtree.
+                        database = getattr(self._ws.backends.get("main"), "db", None)
+                        if database is not None:
+                            database.engine.dispose()
                         reset_chroma_system(directory)
                 self._registered_chroma_directory = None
 

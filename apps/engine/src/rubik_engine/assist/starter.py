@@ -589,6 +589,10 @@ class StarterGenerator:
         try:
             while pending or running:
                 cap = min(2, max(1, int(getattr(control, "current", 2))))
+                # The local verification handles share a one-connection pool.
+                # A second checkout cannot observe cancellation while queued.
+                if source["kind"] == "sqlite":
+                    cap = 1
                 while pending and len(running) < cap:
                     index, item = pending.pop(0)
                     task = asyncio.create_task(finish_pool_task(submit_in_pool("starter", self.execute, source, item, limiter)))

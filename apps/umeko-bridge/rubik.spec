@@ -22,7 +22,8 @@ a = Analysis([str(root / "rubik.py")], pathex=[str(src), str(root)],
                        "pdfplumber", "pdfminer", "docx", "lxml"],
              runtime_hooks=[str(root / "win_platform.py")],
              hiddenimports=sorted(set(hidden + ["shared","psutil","contract","relay","socksio","cryptography.fernet","ingest","embed","mcp.client.streamable_http",
-                "mcp.server.streamable_http","uvicorn.lifespan.on","uvicorn.protocols.http.h11_impl"])), datas=datas, binaries=binaries)
+                "mcp.server.streamable_http","uvicorn.lifespan.on","uvicorn.protocols.http.h11_impl",
+                "slim_stdio"])), datas=datas, binaries=binaries)
 # Package hooks can collect distribution metadata even for excluded imports.
 excluded_distributions = {name.lower() for name in a.excludes} | {
     "pillow", "python_docx", "pdfminer_six", "puresasl", "_tcl_data", "_tk_data"

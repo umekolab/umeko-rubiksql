@@ -157,21 +157,37 @@ async def delete_project(project_id: str, request: Request, body: ProjectDeleteI
         source_ids.add(sid)
 
     async def settle():
+        deadline = asyncio.get_running_loop().time() + 15.0
+
+        def remaining():
+            return max(0.0, deadline - asyncio.get_running_loop().time())
+
         for sid in source_ids:
             svc.assist.cancel_source(sid)
         active = {"queued", "running", "pausing", "paused", "cancelling"}
         jobs = [job["id"] for job in svc.jobs.list(limit=-1)
                 if job.get("target_id") in source_ids and job.get("status") in active]
         for jid in jobs:
-            svc.jobs.cancel(jid)
+            try:
+                svc.jobs.cancel(jid)
+            except NotFound:
+                pass
         runs, *assist = await asyncio.gather(
-            svc.runs.cancel_project(project_id, sorted(source_ids)),
-            *(svc.assist.wait_source_cancelled(sid) for sid in source_ids),
+            svc.runs.cancel_project(project_id, sorted(source_ids), timeout=remaining()),
+            *(svc.assist.wait_source_cancelled(sid, timeout=remaining()) for sid in source_ids),
         )
         if runs["pending"] or not all(assist):
             raise Conflict("项目仍有任务运行，请稍后重试")
-        while any(svc.jobs.get(jid, tail=0)["status"] in active for jid in jobs):
-            await asyncio.sleep(.05)
+        while True:
+            try:
+                busy = any(svc.jobs.get(jid, tail=0)["status"] in active for jid in jobs)
+            except NotFound:
+                busy = False
+            if not busy:
+                return
+            if remaining() <= 0:
+                raise Conflict("等待项目任务停止超时")
+            await asyncio.sleep(min(.05, remaining()))
 
     try:
         await asyncio.wait_for(settle(), timeout=15)

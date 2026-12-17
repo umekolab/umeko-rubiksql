@@ -576,7 +576,7 @@ class Service:
     async def idle_watch(self,server):
         while not server.should_exit:
             await asyncio.sleep(.25)
-            if self.dead():
+            if self.dead() or (self.host_managed and self.retiring):
                 server.should_exit=True
                 return
             if self.requests or self.tasks or await self.busy():
@@ -665,7 +665,7 @@ async def daemon(host_managed=False):
             engine_health={}
             if bridge and getattr(bridge,'url',None):
                 try:
-                    engine_health=bridge.api('/health') or {}
+                    engine_health=await asyncio.to_thread(bridge.api,'/health') or {}
                 except Exception:
                     engine_health={}
             response=JSONResponse(dict(pid=info['pid'],started=info['started'],exiting=exiting,
