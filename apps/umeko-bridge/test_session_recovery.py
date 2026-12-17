@@ -65,6 +65,55 @@ def _bare_bridge(root, sessions):
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_monitor_survives_delete_under_mutex_contention(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from weakref import WeakValueDictionary
+        with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(1) as pool:
+            sessions = {"a": {"project_id": "p", "files": {}},
+                        "transition": {"deleting": True, "files": {}},
+                        "b": {"files": {}}}
+            bridge = _bare_bridge(folder, sessions)
+            bridge.session_locks = WeakValueDictionary()
+            bridge.strict_source_chat_model = True
+            bridge.rebound.update(dict.fromkeys(sessions, "model"))
+            deleting, release, ready = threading.Event(), threading.Event(), threading.Event()
+            row = dict(job="fresh", ready=False, progress_pct=30, starter_done=True)
+
+            def api(path, *args):
+                if path.startswith("/projects/"):
+                    deleting.set()
+                    if not release.wait(6):
+                        raise TimeoutError("test purge stalled")
+                    return {}
+                if path != "/jobs/fresh?tail=0":
+                    raise AssertionError(path)
+                return {"status": "done"}
+
+            bridge.url = "test"
+            bridge.api = api
+            bridge.persist = lambda: ready.set() if row["ready"] else None
+            bridge.worker = threading.Thread(target=bridge.monitor, daemon=True)
+            with bridge.mutex:
+                bridge.worker.start()
+                deletion = pool.submit(bridge.delete_session, "a")
+            try:
+                self.assertTrue(deleting.wait(3))
+                with bridge.mutex:
+                    self.assertIn("a", bridge.deleting_sessions)
+                    self.assertNotIn("a", bridge.rebound)
+                    sessions["b"]["files"]["new.csv"] = row
+                self.assertTrue(ready.wait(4))
+                self.assertTrue(row["ready"])
+                release.set()
+                deletion.result(timeout=3)
+                self.assertTrue(bridge.worker.is_alive())
+                self.assertNotIn("a", bridge.session_locks)
+            finally:
+                release.set()
+                bridge.closing.set()
+                bridge.worker.join(3)
+
+
     def test_replacement_waits_for_own_rebind(self):
         row = dict(engine_id="s", replace_job="old")
         b = _bare_bridge(".", {"aa": {"files": {"k": row}}})

@@ -27,7 +27,7 @@ import random
 import re
 import contextvars
 from contextlib import contextmanager, nullcontext
-from collections import defaultdict
+from weakref import WeakValueDictionary
 from datetime import datetime
 from cryptography.fernet import Fernet
 from relay import Relay, bypass, validate_url
@@ -352,7 +352,7 @@ class Bridge:
         self.chat_gate=threading.RLock()
         self.rebound = {}
         self.model_lock = threading.RLock()
-        self.session_locks = defaultdict(threading.RLock)
+        self.session_locks = WeakValueDictionary()
         self.deleting_sessions = set()
         self.chat_model_id=None
         self.chat_models={}
@@ -392,6 +392,11 @@ class Bridge:
     def persist(self):
         with self.mutex:
             save(self.path, self.state)
+
+    def _session_lock(self, session_id):
+        # Owners and waiters retain the same lock until the last one exits.
+        with self.mutex:
+            return self.session_locks.setdefault(session_id, threading.RLock())
 
     def session_scope(self, session_id):
         """Bind a host-managed session to the current async/thread context."""
@@ -464,7 +469,7 @@ class Bridge:
         """Bind a reconnecting session's persisted sources to a fresh route."""
         if not model_id or not session_id:
             return
-        with self.session_locks[session_id]:
+        with self._session_lock(session_id):
             with self.mutex:
                 session = self.state.get('sessions', {}).get(session_id)
                 rows = list((session or {}).get('files', {}).items())
@@ -505,15 +510,18 @@ class Bridge:
 
     def delete_session(self, session_id):
         """Serialize purge with same-session rebinds and clear its guard."""
-        with self.session_locks[session_id]:
-            if session_id in self.deleting_sessions:
-                return dict(deleted_sources=0, purged_runs=0, purged_jobs=0,
-                            purged_diagnoses=0, removed_files=0, deferred_deletes=[])
-            self.deleting_sessions.add(session_id)
+        with self._session_lock(session_id):
+            with self.mutex:
+                if session_id in self.deleting_sessions:
+                    return dict(deleted_sources=0, purged_runs=0, purged_jobs=0,
+                                purged_diagnoses=0, removed_files=0, deferred_deletes=[])
+                self.deleting_sessions.add(session_id)
+                self.rebound.pop(session_id, None)
             try:
                 return self._delete_session(session_id)
             finally:
-                self.deleting_sessions.discard(session_id)
+                with self.mutex:
+                    self.deleting_sessions.discard(session_id)
 
     def _delete_session(self, session_id):
         """Purge a host-managed session and its engine/data artifacts.
@@ -522,13 +530,12 @@ class Bridge:
         export paths are removed after the API call, with locked paths queued
         for the normal retirement collector.
         """
-        with self.session_locks[session_id]:
+        with self._session_lock(session_id):
             with self.mutex:
                 session = self.state.get('sessions', {}).get(session_id)
                 if not session:
                     return dict(deleted_sources=0, purged_runs=0, purged_jobs=0,
                                 purged_diagnoses=0, removed_files=0, deferred_deletes=[])
-                self.rebound.pop(session_id, None)
                 files = session.setdefault('files', {})
                 source_ids = {r.get('engine_id') or r.get('source') for r in files.values()
                               if r.get('engine_id') or r.get('source')}
@@ -1174,9 +1181,12 @@ class Bridge:
                                 for sid, item in self.state.get('sessions', {}).items() if sid in self.rebound)
             for session_id, rows in sessions:
                 with self.mutex:
-                    if session_id and session_id not in self.rebound:
+                    if session_id and (session_id in self.deleting_sessions or session_id not in self.rebound):
                         continue
-                    scope = self.session_scope(session_id) if session_id else nullcontext()
+                    try:
+                        scope = self.session_scope(session_id) if session_id else nullcontext()
+                    except (RuntimeError, ValueError):
+                        continue
                 with scope:
                     if session_id:
                         self.collect_old()
