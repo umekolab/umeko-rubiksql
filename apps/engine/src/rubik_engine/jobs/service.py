@@ -594,8 +594,14 @@ class JobService:
     def _validate_source_build_models(self, options: dict[str, Any]) -> None:
         if self.models.active_embedding() is None:
             raise Unprocessable("尚未配置检索模型，请先在「模型 → 检索模型」里添加并应用", code="embedding_missing")
-        if options.get("profile_columns", False) and self.models.default_chat() is None:
-            raise Unprocessable("已启用描述整理，请配置默认对话模型，或关闭描述整理后初始化", code="chat_model_missing")
+        if options.get("profile_columns", False):
+            model_id = options.get("chat_model_id")
+            try:
+                model = self.models.get_chat(model_id) if model_id else (None if self.settings.strict_source_chat_model else self.models.default_chat())
+            except Exception:
+                model = None
+            if model is None:
+                raise Unprocessable("已启用描述整理，请配置数据源对话模型后初始化", code="chat_model_missing")
 
     def enqueue_embedding_rebuild(self, embedding_id: str) -> str:
         with self._admission:
@@ -1170,7 +1176,10 @@ class JobService:
 
     def _build_input(self, source_id: str, version: int, *, embedding_id: str | None = None, profile: bool = True, options: dict | None = None) -> BuildInput:
         src = self.catalog.get_source(source_id)
-        options = src["options"] if options is None else options
+        # Checkpoints may contain an old snapshot.  Credentials and model
+        # bindings are always taken from the live source row after restart.
+        live_options = src["options"]
+        options = {**(options or {}), **live_options}
         active = self.models.get_embedding(embedding_id) if embedding_id else self.models.active_embedding()
         if active is None:
             raise Unprocessable("尚未配置检索模型", code="embedding_missing")
@@ -1179,7 +1188,11 @@ class JobService:
             # 选中的调用格式一次只能发一条：从一开始就按单条发，不靠整批被拒后逐步减半
             options = {**options, "embedding_batch_size": embed_client.batch_limit}
         profile_client = None
-        default = self.models.default_chat()
+        model_id = live_options.get("chat_model_id")
+        try:
+            default = self.models.get_chat(model_id) if model_id else (None if self.settings.strict_source_chat_model else self.models.default_chat())
+        except Exception:
+            default = None
         chat_client = self.models.chat_client(default.id) if default is not None else None
         if profile and options.get("profile_columns", False):
             if default is None:
@@ -1189,13 +1202,16 @@ class JobService:
         embedding_snapshot = None
         if src["active_version"]:
             with self.user_rules.lock(source_id):
-                previous = _open_previous_knowledge(self.workspaces, source_id, src["active_version"])
+                previous = _open_previous_knowledge(self.workspaces, source_id, src["active_version"], lease=True)
                 if previous is not None:
-                    if embedding_id is not None and previous[1] is not None:
-                        embedding_snapshot = lambda: self._embedding_snapshot(source_id, src["active_version"])
-                    else:
-                        ws, _ = previous
-                        previous_rules = ws.rows(ws.entities.Rule, {"db_id": {"$eq": source_id}}, select=["title", "desc", "tags", "triggers", "scope", "example"])
+                    try:
+                        if embedding_id is not None and previous[1] is not None:
+                            embedding_snapshot = lambda: self._embedding_snapshot(source_id, src["active_version"])
+                        else:
+                            ws, _ = previous
+                            previous_rules = ws.rows(ws.entities.Rule, {"db_id": {"$eq": source_id}}, select=["title", "desc", "tags", "triggers", "scope", "example"])
+                    finally:
+                        self.workspaces.release(source_id, src["active_version"])
         spec = self.catalog.source_spec(source_id)
         return BuildInput(
             source_id=source_id, kind=src["kind"], spec=spec, options=options, identity_options=src["options"], knowledge_root=self.settings.knowledge_dir, version=version,
@@ -1283,7 +1299,13 @@ class JobService:
                    if (marker := (await self._storage(uploads.pending_conversion, options.get(key)))) is not None]
         if not pending:
             return False, warnings
-        default = (await self._storage(self.models.default_chat))
+        live_options = (await self._storage(self.catalog.get_source, run.target_id))["options"]
+        options = {**options, **live_options}
+        model_id = live_options.get("chat_model_id")
+        try:
+            default = (await self._storage(self.models.get_chat, model_id)) if model_id else (None if self.settings.strict_source_chat_model else (await self._storage(self.models.default_chat)))
+        except Exception:
+            default = None
         if default is None:
             raise Unprocessable("上传的资料不是标准格式，需要默认对话模型转换；请先在模型页配置默认对话模型，或整理成标准格式后重新上传", code="chat_model_missing")
         client = (await self._storage(self.models.chat_client, default.id))

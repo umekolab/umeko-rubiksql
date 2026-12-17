@@ -18,6 +18,35 @@ from unittest.mock import patch
 
 from rubik import BUSY, WAITING, EMPTY, READY, RECEIVED, choose_port
 from test_bridge import Fake
+from shared import Service, _read_admin_token, descriptor
+
+
+class SharedProtocolTests(unittest.TestCase):
+    def test_shared_descriptor_does_not_require_token(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            value={'port':30123,'pid':1,'started':2.0,'shared':True}
+            (root/'service.json').write_text(json.dumps(value),encoding='utf8')
+            self.assertEqual(descriptor(root),value)
+            value['shared']=False
+            (root/'service.json').write_text(json.dumps(value),encoding='utf8')
+            self.assertIsNone(descriptor(root))
+
+    def test_admin_line_accepts_eof_without_newline(self):
+        import io
+        old=sys.stdin
+        try:
+            token=secrets.token_urlsafe()
+            sys.stdin=io.TextIOWrapper(io.BytesIO(json.dumps(dict(admin_token=token)).encode()))
+            self.assertEqual(_read_admin_token(),token)
+        finally:
+            sys.stdin=old
+
+    def test_host_idle_defaults_disabled(self):
+        with patch.dict(os.environ,{},clear=False):
+            os.environ.pop('RUBIK_IDLE_SECONDS',None)
+            service=Service(host_managed=True,admin_token=secrets.token_urlsafe())
+            self.assertEqual(service.idle,0)
 
 
 class HostJob:

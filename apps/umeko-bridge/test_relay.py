@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib import request
@@ -142,6 +143,46 @@ def tls_case(mode):
 
 
 class RelayTests(unittest.TestCase):
+    def test_stable_embed_auth_and_idle_reap(self):
+        """The engine-facing embed credential survives relay re-instantiation."""
+        class Embed(BaseHTTPRequestHandler):
+            def log_message(self,*args):
+                pass
+            def do_GET(self):
+                body=b'{"data":[{"id":"bge","dimensions":2}]}'
+                self.send_response(200); self.send_header('Content-Length',str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get('Content-Length','0')))
+                body=b'{"data":[]}'
+                self.send_response(200); self.send_header('Content-Length',str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+        class Proc:
+            def __init__(self): self.dead=False; self.terminated=False
+            def poll(self): return 1 if self.dead else None
+            def terminate(self): self.terminated=True; self.dead=True
+            def wait(self,timeout=None): return 0
+        with tempfile.TemporaryDirectory() as folder:
+            embed=ThreadingHTTPServer(('127.0.0.1',choose_port()),Embed)
+            threading.Thread(target=embed.serve_forever,daemon=True).start()
+            try:
+                root=Path(folder); secret='A'*44
+                with closing(relay.Relay(root,secret=secret,embed_idle_seconds=.1)) as gateway:
+                    first=gateway.embed_token
+                    proc=Proc(); gateway.attach_embed(proc,port=embed.server_port,name='bge')
+                    with httpx.Client(trust_env=False,timeout=5) as cli:
+                        response=cli.get('http://127.0.0.1:%d/embed/v1/models'%gateway.port,
+                                         headers={'Authorization':'Bearer '+first})
+                        self.assertEqual(response.status_code,200)
+                        self.assertEqual(cli.get('http://127.0.0.1:%d/embed/v1/models'%gateway.port,
+                                         headers={'Authorization':'Bearer wrong'}).status_code,401)
+                    time.sleep(.7)
+                    self.assertTrue(proc.terminated)
+                with closing(relay.Relay(root,secret=secret)) as again:
+                    self.assertEqual(first,again.embed_token)
+            finally:
+                embed.shutdown(); embed.server_close()
+
     def test_startup_failure(self):
         with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,clean_env(),clear=True):
             with closing(relay.bind()) as sock,patch.object(relay,'bind',return_value=sock), \

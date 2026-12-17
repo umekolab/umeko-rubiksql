@@ -129,7 +129,8 @@ class WorkspaceCache:
                     self._source_pins[source_id] = count
                 else:
                     self._source_pins.pop(source_id)
-                self._evict()
+                released = self._evict_locked()
+            self._release(released)
 
     def open(self, source_id: str, version: int, *, expected_dimension: int | None,
              lease: bool = False) -> tuple[KnowledgeWorkspace, KnowledgeMeta]:
@@ -146,8 +147,16 @@ class WorkspaceCache:
                     if state_path.is_file():
                         state = json.loads(state_path.read_text(encoding="utf-8"))
                         if state["status"] in {"pending", "recovering"} and not (hit.users or self._source_pins.get(source_id)):
-                            self._remove((source_id, version))
+                            stale = self._detach((source_id, version))
                             hit = None
+                        else:
+                            stale = None
+                    else:
+                        stale = None
+                else:
+                    stale = None
+            if stale is not None:
+                stale.release()
             if hit is None and (directory / META_FILE).is_file():
                 # Recovery may wait minutes. Never hold the cache-wide mutex
                 # while preparing this one version; its path lock excludes opens.
@@ -188,8 +197,9 @@ class WorkspaceCache:
             hit.at = time.monotonic()
             hit.users += int(lease)
             self._items.move_to_end(key)
-            self._evict(protect=key)
-            return hit.ws, hit.meta
+            released = self._evict_locked(protect=key)
+        self._release(released)
+        return hit.ws, hit.meta
 
     def release(self, source_id: str, version: int) -> None:
         with self._lock:
@@ -201,10 +211,15 @@ class WorkspaceCache:
             if not entry.users:
                 entry.size = estimated_workspace_bytes(entry.ws, version_dir(self.root, *key))
                 if entry.retired and not self._source_pins.get(source_id):
-                    self._remove(key)
-            # A completed question must retain the version it just warmed. Other
+                    released = [self._detach(key)]
+                else:
+                    released = []
+            else:
+                released = []
+            # # A completed question must retain the version it just warmed. Other
             # idle versions can still be retired to admit a different version.
-            self._evict(protect=key)
+            released.extend(self._evict_locked(protect=key))
+        self._release(released)
 
     def adopt(self, source_id: str, version: int, ws: KnowledgeWorkspace, meta: KnowledgeMeta) -> None:
         """Take ownership of a completed, reconnected candidate without opening HB again."""
@@ -220,9 +235,12 @@ class WorkspaceCache:
                 if previous is not None and (previous.users or self._source_pins.get(source_id)):
                     raise Conflict("候选知识库正在使用，不能替换工作区")
                 if previous is not None:
-                    self._remove(key)
+                    previous_ws = self._detach(key)
+                else:
+                    previous_ws = None
                 self._items[key] = _Entry(ws, meta, time.monotonic(), estimated_workspace_bytes(ws, directory))
-                self._evict(protect=key)
+                released = self._evict_locked(protect=key)
+            self._release(([previous_ws] if previous_ws else []) + released)
         except BaseException:
             ws.release()
             raise
@@ -252,14 +270,22 @@ class WorkspaceCache:
                     self.release(source_id, version)
         return opened
 
-    def _remove(self, key: tuple[str, int]) -> None:
-        self._items.pop(key).ws.release()
+    def _detach(self, key: tuple[str, int]):
+        entry = self._items.pop(key, None)
+        return entry.ws if entry is not None else None
 
-    def _evict(self, *, protect: tuple[str, int] | None = None) -> None:
+    @staticmethod
+    def _release(items) -> None:
+        for ws in items or ():
+            if ws is not None:
+                ws.release()
+
+    def _evict_locked(self, *, protect: tuple[str, int] | None = None):
+        released = []
         now = time.monotonic()
         for key, entry in list(self._items.items()):
             if key != protect and not entry.users and not self._source_pins.get(key[0]) and (entry.retired or self.idle_s is not None and now - entry.at > self.idle_s):
-                self._remove(key)
+                released.append(self._detach(key))
         total = sum(entry.size for entry in self._items.values())
         for key, entry in list(self._items.items()):
             if total <= self.budget_bytes and (self.capacity is None or len(self._items) <= self.capacity):
@@ -267,21 +293,26 @@ class WorkspaceCache:
             if key == protect or entry.users or self._source_pins.get(key[0]):
                 continue
             total -= entry.size
-            self._remove(key)
+            released.append(self._detach(key))
+        return released
 
     def drop(self, source_id: str, version: int | None = None, *, except_version: int | None = None) -> None:
+        released = []
         with self._lock:
             for key, entry in list(self._items.items()):
                 if key[0] == source_id and key[1] != except_version and (version is None or key[1] == version):
                     if entry.users or self._source_pins.get(source_id):
                         entry.retired = True
                     else:
-                        self._remove(key)
+                        released.append(self._detach(key))
+        self._release(released)
 
     def close_all(self) -> None:
+        released = []
         with self._lock:
             for key, entry in list(self._items.items()):
                 if entry.users or self._source_pins.get(key[0]):
                     entry.retired = True
                 else:
-                    self._remove(key)
+                    released.append(self._detach(key))
+        self._release(released)

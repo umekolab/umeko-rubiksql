@@ -86,6 +86,17 @@ def engine(name):
     env = dict(os.environ, PYTHON_DOTENV_DISABLED="1", PYTHONPATH=str(src))
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", str(stage / "umeko-bridge/rubik.spec")], env=env, check=True)
     root = Path("dist/rubik")
+    import pefile
+    from xml.etree import ElementTree
+    with pefile.PE(str(root / "rubik.exe")) as pe:
+        resource, = [entry for entry in pe.DIRECTORY_ENTRY_RESOURCE.entries if entry.id == 24]
+        data = resource.directory.entries[0].directory.entries[0].data.struct
+        manifest = ElementTree.fromstring(pe.get_data(data.OffsetToData, data.Size))
+        require(manifest.findtext(".//{*}activeCodePage") == "UTF-8", "activeCodePage")
+    libraries = {path.name.casefold() for path in root.rglob("*.dll")}
+    for dll in ("msvcp140.dll", "vcruntime140.dll"):
+        require(dll in libraries, dll)
+    print("PE activeCodePage UTF-8, msvcp140.dll, vcruntime140.dll verified")
     require((root / "_internal/rubik_engine/.build_version").read_text() == utc, "build time")
     subprocess.run([str(root / "rubik.exe"), "--sqlite-smoke"], env=env, check=True, timeout=90)
     return zip_tree(root, name, [ENGINE_PATH["engine"]])

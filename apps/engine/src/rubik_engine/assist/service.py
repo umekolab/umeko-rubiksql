@@ -93,6 +93,7 @@ class AssistService:
         self._queue = asyncio.Queue()
         self._pending = {}
         self._refreshing = None
+        self._cancelled_sources: set[str] = set()
         self._locks = {}
         self._limiter = None
         self._discovery_done = asyncio.Event()
@@ -136,6 +137,34 @@ class AssistService:
     async def wait_idle(self) -> None:
         await self._discovery_done.wait()
         await self._queue.join()
+
+    def cancel_source(self, source_id: str) -> bool:
+        """Cancel queued or active refresh work for one source.
+
+        RefreshLimiter interrupts an in-flight source statement.  The worker
+        remains shared with other sessions, so cancellation is represented by
+        a source id and observed at each async boundary.
+        """
+        self._cancelled_sources.add(source_id)
+        removed = self._pending.pop(source_id, None) is not None
+        if self._refreshing and self._refreshing[0] == source_id:
+            limiter = self._limiter
+            if limiter is not None:
+                limiter.close()
+            removed = True
+        return removed
+
+    async def wait_source_cancelled(self, source_id: str, timeout: float = 15.0) -> bool:
+        """Wait until a source is no longer queued or being refreshed."""
+        deadline = asyncio.get_running_loop().time() + max(0.0, timeout)
+        while True:
+            active = bool(self._refreshing and self._refreshing[0] == source_id)
+            if source_id not in self._pending and not active:
+                return True
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(.05, remaining))
 
     def _write_generation(self, source_id, version, status, **fields):
         current = self.source_assist(source_id)
@@ -194,13 +223,17 @@ class AssistService:
 
     async def _run_refreshes(self, backfill):
         try:
-            if backfill:
+            if backfill and not self.catalog.settings.disable_assist_backfill:
                 await self._discover_backfill()
         finally:
             self._discovery_done.set()
         while True:
             source_id = await self._queue.get()
-            request = self._pending.pop(source_id)
+            request = self._pending.pop(source_id, None)
+            if request is None or source_id in self._cancelled_sources:
+                self._cancelled_sources.discard(source_id)
+                self._queue.task_done()
+                continue
             version = request["version"]
             self._refreshing = (source_id, version)
             limiter = None
@@ -270,6 +303,7 @@ class AssistService:
                         if self._limiter is limiter:
                             self._limiter = None
                         self._refreshing = None
+                        self._cancelled_sources.discard(source_id)
                         self._queue.task_done()
 
     # ---------- 存取 ----------
@@ -299,7 +333,7 @@ class AssistService:
     def _source_summary(self, source: dict[str, Any], budget: int) -> str:
         """Retain source tables, columns, rules and examples; wire pages bound text."""
         tables = self.catalog.source_tables(source["id"])
-        ws, meta = self.workspaces.open(source["id"], source["active_version"], expected_dimension=None)
+        ws, meta = self.workspaces.open(source["id"], source["active_version"], expected_dimension=None, lease=True)
         from ..sources.identifier_case import configured_view
         ws, _ = configured_view(ws, meta, self.catalog.source_spec(source["id"]))
         where = {"db_id": {"$eq": source["id"]}}
@@ -326,15 +360,27 @@ class AssistService:
                 lines.extend(f"- {e['question']}" for e in (examples if complete else examples[:20]) if e.get("question"))
             text = "\n".join(lines)
             return text if complete or len(text) <= budget else text[:budget] + "\n…（摘要已截断）"
-        return retain_inline(render(False), render(True))
+        try:
+            return retain_inline(render(False), render(True))
+        finally:
+            self.workspaces.release(source["id"], source["active_version"])
 
     def _summary(self, sources: list[dict[str, Any]]) -> str:
         budget = max(2000, SUMMARY_MAX_CHARS // max(1, len(sources)))
         summaries = [self._source_summary(s, budget) for s in sources]
         return retain_inline("\n\n".join(summaries), "\n\n".join(complete_value(s) for s in summaries))
 
-    async def _ask(self, summary: str, *, cross_note: str) -> tuple[list[str], str, int]:
-        model = (await save_in_pool(lambda: self.models.default_chat()))
+    def source_chat(self, source):
+        model_id = (source.get("options") or {}).get("chat_model_id")
+        if model_id:
+            return self.models.get_chat(model_id)
+        if self.catalog.settings.strict_source_chat_model:
+            raise Unprocessable("数据源尚未绑定对话模型", code="chat_model_missing")
+        return self.models.default_chat()
+
+    async def _ask(self, summary: str, *, cross_note: str, source_id: str | None = None) -> tuple[list[str], str, int]:
+        source = await save_in_pool(self.catalog.get_source, source_id) if source_id else {}
+        model = await save_in_pool(self.source_chat, source)
         if model is None:
             raise Unprocessable("尚未配置对话模型，请先在「模型」里添加", code="chat_model_missing")
         client = (await save_in_pool(lambda: self.models.chat_client(model.id)))

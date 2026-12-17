@@ -93,8 +93,9 @@ class PublicKnowledge:
                              resolution=request.get("safety_resolution"), applicability=request.get("applicability"),
                              chat_model_id=request.get("chat_model_id"))
         request["safety"] = safety
-        _, ws, _ = self.jobs.user_rules._active(source_id)
-        by_title = {entry["title"]: entry for entry in visible_items(self.jobs.user_rules, ws, source_id, None)}
+        with self.jobs.user_rules.lease_scope():
+            _, ws, _ = self.jobs.user_rules._active(source_id)
+            by_title = {entry["title"]: entry for entry in visible_items(self.jobs.user_rules, ws, source_id, None)}
         changes = {}
         for entry in safety["replacements"]:
             changes[entry["title"]] = {**entry, "after": None if entry["kind"] == "rule" else ""}
@@ -185,8 +186,11 @@ class PublicKnowledge:
                 return self._unchanged(request, current, current["source_revision"])
             if self.jobs._queue is None:
                 raise Unprocessable("知识维护任务尚未启动")
-            ws, _ = self.workspaces.open(source_id, current["active_version"], expected_dimension=None)
-            matching = ws.rows(ws.entities.Rule, {"db_id": {"$eq": source_id}, "title": {"$eq": title}})
+            ws, _ = self.workspaces.open(source_id, current["active_version"], expected_dimension=None, lease=True)
+            try:
+                matching = ws.rows(ws.entities.Rule, {"db_id": {"$eq": source_id}, "title": {"$eq": title}})
+            finally:
+                self.workspaces.release(source_id, current["active_version"])
             if any(not public_rule(row) for row in matching):
                 raise ValidationError("此名称属于个人条目，不能作为公共规则修改")
             after = {"title": title, **request["value"], "tags": matching[0].get("tags", []) if matching else []} if request["value"] is not None else None

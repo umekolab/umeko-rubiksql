@@ -394,13 +394,16 @@ class StarterGenerator:
     def knowledge(self, source):
         tables = self.service.catalog.source_tables(source["id"])["tables"]
         tables = [{**t, "relation_id": t.get("relation_id") or t["name"]} for t in tables]
-        ws, meta = self.service.workspaces.open(source["id"], source["active_version"], expected_dimension=None)
-        from ..sources.identifier_case import configured_view
-        ws, _ = configured_view(ws, meta, self.service.catalog.source_spec(source["id"]))
-        where = {"db_id": {"$eq": source["id"]}}
-        examples = ws.rows(ws.entities.Example, where, select=["question", "sql", "tables"])
-        rules = ws.rows(ws.entities.Rule, where, select=["title", "desc"])
-        return tables, examples, rules
+        ws, meta = self.service.workspaces.open(source["id"], source["active_version"], expected_dimension=None, lease=True)
+        try:
+            from ..sources.identifier_case import configured_view
+            ws, _ = configured_view(ws, meta, self.service.catalog.source_spec(source["id"]))
+            where = {"db_id": {"$eq": source["id"]}}
+            examples = ws.rows(ws.entities.Example, where, select=["question", "sql", "tables"])
+            rules = ws.rows(ws.entities.Rule, where, select=["title", "desc"])
+            return tables, examples, rules
+        finally:
+            self.service.workspaces.release(source["id"], source["active_version"])
 
     async def ask(self, prompt):
         with request_class("background"):
@@ -410,7 +413,8 @@ class StarterGenerator:
                 raise ModelTimeoutError(model_error_message(exc)) from exc
 
     async def _ask(self, prompt):
-        model = await save_in_pool(self.service.models.default_chat)
+        source = await save_in_pool(self.service.catalog.get_source, self._source_id)
+        model = await save_in_pool(self.service.source_chat, source)
         if model is None:
             raise Unprocessable("尚未配置对话模型，请先在「模型」里添加", code="chat_model_missing")
         client = await save_in_pool(self.service.models.chat_client, model.id)
@@ -450,7 +454,7 @@ class StarterGenerator:
         # admission and outcome feedback stay with that transport.
         endpoint_limit = None
         if self.service is not None and getattr(self.service, "models", None) is not None:
-            model = await save_in_pool(self.service.models.default_chat)
+            model = await save_in_pool(self.service.source_chat, source)
             if model is not None:
                 endpoint_limit = getattr(await save_in_pool(self.service.models.chat_client, model.id), "adaptive_limiter", None)
         local_limit = AdaptiveLimit(None, window=START_CONCURRENCY)
@@ -610,6 +614,7 @@ class StarterGenerator:
         return [item for _, item in sorted(accepted)]
 
     async def generate(self, source, *, previous=None, changed_tables=None, limiter=None, allow_empty=False):
+        self._source_id = source["id"]
         watch = Stopwatch()
         tables, imported, rules = await finish_pool_task(submit_in_pool("starter", self.knowledge, source))
         names = {t["relation_id"] for t in tables}

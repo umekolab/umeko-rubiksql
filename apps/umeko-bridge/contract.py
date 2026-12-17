@@ -12,7 +12,7 @@ from mcp.types import CallToolResult, TextContent
 
 import rubik
 
-VERSION='0.1.0'
+VERSION='0.2.0'
 
 
 class Record(BaseModel):
@@ -30,7 +30,7 @@ class FileInfo(Record):
 
 class Versions(Record):
     engine: str | None
-    bridge: Literal['0.1.0']
+    bridge: Literal['0.2.0']
     schema_version: int | None = Field(alias='schema')
     embed_model: str
 

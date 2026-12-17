@@ -60,6 +60,7 @@ def source_dashboard(catalog: Any, workspaces: Any) -> Any:
         def __init__(self) -> None:
             super().__init__()
             self._source_ids: dict[str, str] = {}
+            self._leases: dict[str, tuple[str, int]] = {}
 
         def _selected_source(self, sources: list[dict[str, Any]]) -> str | None:
             requested = _console_workspace.get()
@@ -96,7 +97,11 @@ def source_dashboard(catalog: Any, workspaces: Any) -> Any:
                 previous = self._source_ids.get(session_id)
                 self._source_ids[session_id] = source["id"]
                 try:
-                    wrapped, _ = workspaces.open(source["id"], source["active_version"], expected_dimension=None)
+                    old = self._leases.pop(session_id, None)
+                    if old is not None:
+                        workspaces.release(*old)
+                    wrapped, _ = workspaces.open(source["id"], source["active_version"], expected_dimension=None, lease=True)
+                    self._leases[session_id] = (source["id"], source["active_version"])
                     self.ws, self.ws_id = wrapped._ws, wrapped.id
                     workspace = self.ws
                     return {"ws_id": workspace.id, **workspace.health()}
@@ -118,7 +123,18 @@ def source_dashboard(catalog: Any, workspaces: Any) -> Any:
                     self._source_ids.pop(_console_session.get(), None)
                     raise ValueError("数据源尚未完成初始化或已被删除")
                 # 使用与问答相同的版本目录、后端路径及实体定义；缓存淘汰后也可重新打开。
-                wrapped, _ = workspaces.open(source["id"], source["active_version"], expected_dimension=None)
+                session_id = _console_session.get()
+                current = self._leases.get(session_id)
+                target = (source["id"], source["active_version"])
+                if current != target:
+                    if current is not None:
+                        workspaces.release(*current)
+                    wrapped, _ = workspaces.open(source["id"], source["active_version"], expected_dimension=None, lease=True)
+                    self._leases[session_id] = target
+                    self.ws, self.ws_id = wrapped._ws, wrapped.id
+                else:
+                    # Keep the lease acquired when this session selected the source.
+                    return self.ws
                 self.ws, self.ws_id = wrapped._ws, wrapped.id
                 return self.ws
 

@@ -37,6 +37,7 @@ import re
 import threading
 from collections.abc import Iterable
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import wraps
 from typing import Any
 
 from rubiksql_hb.tools.knowledge import DESC_TAG_PREFIX, OWNER_TAG_PREFIX, ORIGIN_TAG_PREFIX, USER_SCOPE_ALL_TAG, description_target, rule_origin, rule_owner
@@ -159,6 +160,7 @@ class UserRules:
         self._locks: dict[str, threading.RLock] = {}
         self._guard = threading.Lock()
         self._reserved_titles: set[str] = set()
+        self._lease_local = threading.local()
 
     def lock(self, source_id: str) -> threading.RLock:
         """Saves to a source and the publish of its new version never interleave."""
@@ -178,10 +180,39 @@ class UserRules:
         src = self.catalog.get_source(source_id)
         if not src.get("active_version"):
             raise Unprocessable(f"数据源「{src['name']}」的知识库还没有建成，建成后才能保存规则", code="source_not_ready")
-        ws, meta = self.workspaces.open(source_id, src["active_version"], expected_dimension=None)
+        stack = getattr(self._lease_local, "stack", None)
+        ws, meta = self.workspaces.open(source_id, src["active_version"], expected_dimension=None, lease=stack is not None)
+        if stack is not None:
+            stack.append((source_id, src["active_version"]))
         from ..sources.identifier_case import configured_view
         ws, meta = configured_view(ws, meta, self.catalog.source_spec(source_id))
         return src, ws, meta
+
+    @contextmanager
+    def active(self, source_id: str):
+        """Read an active workspace with a lease held for the caller's scope."""
+        previous = getattr(self._lease_local, "stack", None)
+        stack: list[tuple[str, int]] = []
+        self._lease_local.stack = stack
+        try:
+            yield self._active(source_id)
+        finally:
+            for sid, version in reversed(stack):
+                self.workspaces.release(sid, version)
+            self._lease_local.stack = previous
+
+    @contextmanager
+    def lease_scope(self):
+        """Hold all active-source leases opened during one helper operation."""
+        previous = getattr(self._lease_local, "stack", None)
+        stack: list[tuple[str, int]] = []
+        self._lease_local.stack = stack
+        try:
+            yield
+        finally:
+            for sid, version in reversed(stack):
+                self.workspaces.release(sid, version)
+            self._lease_local.stack = previous
 
     @staticmethod
     def _rows(ws: Any, source_id: str) -> list[dict[str, Any]]:
@@ -648,3 +679,34 @@ class UserRules:
                 for key, row in current.items()):
             raise Unprocessable("个人知识未完整同步，不能发布", code="personal_carry_incomplete")
         return len(changed) + len(gone)
+
+
+def _release_user_rule_leases(method):
+    """Give every UserRules operation a bounded cache lease scope.
+
+    Several operations call the read-only safety helpers, which in turn call
+    ``_active``. Keeping the scope on the instance avoids changing all of those
+    helper signatures while still guaranteeing release on every exception path.
+    """
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self.lease_scope():
+            return method(self, *args, **kwargs)
+    return wrapped
+
+
+def with_user_rule_leases(method):
+    """Decorate a helper whose first argument is a UserRules instance."""
+    @wraps(method)
+    def wrapped(user_rules, *args, **kwargs):
+        with user_rules.lease_scope():
+            return method(user_rules, *args, **kwargs)
+    return wrapped
+
+
+for _name in (
+    "list", "list_source", "list_system", "list_knowledge", "_rule_vectors", "save", "update", "_remove",
+    "_apply_safety", "backfill_origins", "sync", "list_descriptions", "list_source_descriptions",
+    "save_description", "delete_description", "carry",
+):
+    setattr(UserRules, _name, _release_user_rule_leases(getattr(UserRules, _name)))

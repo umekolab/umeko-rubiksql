@@ -16,7 +16,7 @@ from ..errors import ValidationError
 from ..ids import new_id
 from ..knowledge.safety import _compare
 from ..knowledge.profile_requests import retry_delay
-from ..knowledge.user_rules import _description_tag, _require_owner
+from ..knowledge.user_rules import _description_tag, _require_owner, with_user_rule_leases
 from ..llm.request_facts import request_fact_scope
 from ..storage.db import loads, now_iso
 
@@ -35,6 +35,7 @@ def _comparison_item(item):
                (*IDENTITY_FIELDS, "id", "source", "added_at", "personal")}, "desc": item["content"]}
 
 
+@with_user_rule_leases
 def _current_personal(user_rules, item, owner):
     """Read only the referenced rule/description, never enumerate the corpus."""
     _, ws, _ = user_rules._active(item["source_id"])

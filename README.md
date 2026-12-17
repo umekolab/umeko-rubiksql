@@ -19,7 +19,11 @@ Umeko 启动进程时传入以下环境变量。
 |`RUBIK_EXPORT_DIR`|可选。本对话导出 CSV 的目录；未设置或不可写时使用 `RUBIK_HOME/exports`|
 |`RUBIK_HB_HOME`|可选。HeavenBase 数据目录的根，后台进程在其下使用 `v1` 子目录；未设置或为空时使用 `RUBIK_HOME\h`。多个 RUBIK_HOME 可以共用同一个目录|
 
-同一个 RUBIK_HOME 下的多个对话共用一个后台服务。第一次调用工具时由 rubik.exe 启动该服务，服务再启动引擎和嵌入进程，空闲 10 分钟后自动退出。后台服务留在启动它的 Windows 作业对象中，宿主应让所有对话共用同一个作业对象，否则关闭一个对话的作业会同时结束其他对话正在使用的服务。聊天密钥只保存在服务内存中，引擎通过本机回环地址上的中转访问聊天服务。ask 支持 MCP 取消通知，运行期间约每 10 秒发送一次进度通知，客户端应在收到进度时重新计算请求超时，或使用足够长的超时。data_status 除中文说明外还返回结构化结果，格式见 apps/umeko-bridge/contract.py。
+### 后台服务与会话
+
+独立模式由首次工具调用启动后台服务，默认空闲 10 分钟后退出。宿主管理模式由宿主在共享的 Windows 作业对象中运行 `rubik.exe daemon --host-managed <RUBIK_HOME>`，通过标准输入发送一行包含 `admin_token` 的 UTF-8 JSON。宿主以管理员 Bearer 令牌调用 `POST /admin/sessions` 注册 `session_id`、`token` 和可选的绝对路径 `export_dir`。每个标准输入输出客户端设置 `RUBIK_SHARED_MODE=1` 和自己的 `RUBIK_SESSION_TOKEN`。服务在内存中保存令牌和聊天密钥，为每个会话分配独立项目，通过本机中继并发访问各自的模型。注册路径匹配时导出到指定目录，其余情况导出到 `RUBIK_HOME/exports/<session_id>`。
+
+宿主用 `DELETE /admin/sessions/{id}/token` 撤销授权，用 `DELETE /admin/sessions/{id}` 删除会话数据，用 `POST /retire` 关闭服务。宿主管理模式默认保持服务运行。嵌入进程按需启动，默认空闲 180 秒后退出。知识工作区缓存默认容量为 4，空闲期限为 300 秒。客户端应根据 MCP 进度通知延长请求超时。`data_status` 的结构化输出见 `apps/umeko-bridge/contract.py`。
 
 在 Windows 上，本程序对路径长度设有固定上限，与系统是否开启长路径支持无关。上限按解析后的绝对路径的 UTF-16 编码单元数计算：`RUBIK_HOME` 最长 104，`RUBIK_HB_HOME` 最长 94，`RUBIK_WEIGHTS` 最长 244，`RUBIK_EXPORT_DIR` 最长 200；未设置 `RUBIK_HB_HOME` 或其为空时，`RUBIK_HOME` 最长 92。超出时第一次调用工具就返回启动失败，不创建任何文件；导出目录超长时改用 `RUBIK_HOME/exports`。路径包含中文等非 ASCII 字符时，需要 Windows 10 1903 或更新版本。后台服务、引擎和嵌入进程不读写用户个人目录下的 `.heavenbase`。HeavenBase 会把 `RUBIK_HB_HOME` 下模块快照的文件和文件夹设为只读；删除该目录或 `RUBIK_HOME` 前，先结束使用它的后台服务，再清除文件和文件夹的只读属性。
 
@@ -64,7 +68,11 @@ Umeko uses its built-in catalog to download the engine and embedding model from 
 |`RUBIK_EXPORT_DIR`|Optional. Folder for this conversation's CSV exports; `RUBIK_HOME/exports` when unset or not writable|
 |`RUBIK_HB_HOME`|Optional. Root of the HeavenBase data folder; the background processes use its `v1` subfolder. `RUBIK_HOME\h` when unset or empty. Several RUBIK_HOME folders can share one|
 
-All conversations that share a RUBIK_HOME use one background service. The first tool call starts it from rubik.exe; the service starts the engine and the embedding process and exits after 10 idle minutes. The service stays in the Windows job object of the process that started it, so hosts should run all conversations in one job object; closing a per-conversation job would also end the service that other conversations are using. The chat key stays in the service's memory; the engine reaches the chat service through a relay on the loopback interface. ask supports MCP cancellation and sends a progress notification about every 10 seconds while it runs; clients should restart their request timeout on progress or use a long timeout. Besides its Chinese text, data_status returns structured content; see apps/umeko-bridge/contract.py for the schema.
+### Service lifetime and sessions
+
+Standalone clients start the service on first use. The default idle timeout is ten minutes. In host-managed mode, start `rubik.exe daemon --host-managed <RUBIK_HOME>` in a shared Windows job object and send one UTF-8 JSON line containing `admin_token` on stdin. Use the admin bearer token to register a `session_id`, a `token` and an optional absolute `export_dir` with `POST /admin/sessions`. Set `RUBIK_SHARED_MODE=1` and the corresponding `RUBIK_SESSION_TOKEN` for each stdio client. Each session has its own project and chat model. The loopback relay keeps chat keys in memory. Exports use the matching registered directory or fall back to `RUBIK_HOME/exports/<session_id>`.
+
+Use `DELETE /admin/sessions/{id}/token` to revoke access, `DELETE /admin/sessions/{id}` to erase session data and `POST /retire` to stop the service. By default the host keeps the service alive. The embedding process starts on demand and exits after 180 idle seconds. The workspace cache defaults to four entries and a 300-second idle timeout. Extend request timeouts on MCP progress notifications. See `apps/umeko-bridge/contract.py` for structured data_status output.
 
 On Windows, the program enforces fixed path length limits whether or not long path support is enabled. They count UTF-16 code units of the resolved absolute path: `RUBIK_HOME` at most 104, `RUBIK_HB_HOME` 94, `RUBIK_WEIGHTS` 244 and `RUBIK_EXPORT_DIR` 200; when `RUBIK_HB_HOME` is unset or empty, `RUBIK_HOME` at most 92. A longer path makes the first tool call return a start failure without creating any file; a longer export folder falls back to `RUBIK_HOME/exports`. Paths with non-ASCII characters, such as Chinese, need Windows 10 version 1903 or later. The background service, the engine and the embedding process never read or write `.heavenbase` in the user's profile. HeavenBase marks the files and folders of its module snapshot under `RUBIK_HB_HOME` read-only; before deleting that folder or `RUBIK_HOME`, end the background service that uses it, then clear the read-only attribute on its files and folders.
 

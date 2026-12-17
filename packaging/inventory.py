@@ -86,6 +86,19 @@ for path in sorted(Path("dist/rubik").rglob("*")):
         with path.open("rb") as stream:
             files.append([path.relative_to("dist").as_posix(), path.stat().st_size,
                           hashlib.file_digest(stream, "sha256").hexdigest()])
+# Check the frozen tree, including data copied by indirect PyInstaller hooks.
+excluded = {
+    "psycopg2", "psycopg2_binary", "oracledb", "clickhouse_connect", "trino", "pyhive",
+    "thrift", "thrift_sasl", "pure_sasl", "puresasl", "kazoo", "pymysql", "tkinter",
+    "_tkinter", "_tcl_data", "_tk_data", "pil", "pillow", "pypdfium2", "pypdfium2_raw",
+    "pdfplumber", "pdfminer", "pdfminer_six", "docx", "python_docx", "lxml",
+}
+for filename, _, _ in files:
+    if filename.startswith("rubik/_internal/"):
+        package = filename.split("/")[2].casefold().split("-")[0].split(".")[0]
+        if package in excluded or filename.casefold().endswith(".ipynb"):
+            raise ValueError(f"Unexpected frozen dependency: {filename}")
+print("Inventory exclusions verified:", sorted(excluded))
 inventory = {
     "commit": os.environ["GITHUB_SHA"],
     "packageColumns": ["name", "version", "source", "sha256", "license", "matchedInputs"],

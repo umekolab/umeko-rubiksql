@@ -11,8 +11,10 @@ import shutil
 import threading
 import time
 from dataclasses import asdict
+from functools import wraps
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from ..assist.config import assist_default, load_assist
 from ..admin_diagnosis import TestObservation, connection_endpoint
@@ -46,6 +48,21 @@ from .knowledge_state import QUERYABLE_STATES, KnowledgeState
 from .uploads import UploadStore
 
 log = logging.getLogger(__name__)
+
+
+def _leased_workspace_read(method):
+    """Release the active-version cache lease after a catalog read completes."""
+    @wraps(method)
+    def wrapped(self, source_id, version=None, *args, **kwargs):
+        try:
+            return method(self, source_id, version, *args, **kwargs)
+        finally:
+            try:
+                src = self.get_source(source_id)
+                self.workspaces.release(source_id, version or src.get("active_version"))
+            except Exception:
+                pass
+    return wrapped
 
 
 _NETWORK_ERROR = error_pattern("network")
@@ -373,6 +390,126 @@ class CatalogService:
             raise Conflict(f"项目里还有 {count} 个数据源，请先删除数据源再删除项目", code="project_not_empty")
         self.db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
 
+    def purge_project(self, project_id: str, *, extra_source_ids: list[str] | None = None) -> dict[str, Any]:
+        """Delete a project and every durable run/build/diagnosis artifact it owns.
+
+        This is intentionally idempotent.  Older databases have optional diagnosis
+        tables, so deletion is guarded by the live schema rather than migrations.
+        """
+        project = self.db.one("SELECT id FROM projects WHERE id=?", (project_id,))
+        source_ids = {r["id"] for r in self.db.query("SELECT id FROM sources WHERE project_id=?", (project_id,))}
+        source_ids.update(str(s) for s in (extra_source_ids or []) if s)
+        run_ids = {r["id"] for r in self.db.query("SELECT id FROM runs WHERE project_id=?", (project_id,))}
+        if source_ids:
+            for row in self.db.query("SELECT id,scope_json FROM runs"):
+                try:
+                    scope = loads(row["scope_json"], {}) or {}
+                except (TypeError, ValueError):
+                    scope = {}
+                if source_ids.intersection(str(s) for s in (scope.get("source_ids") or [])):
+                    run_ids.add(row["id"])
+        jobs = {r["id"] for r in self.db.query("SELECT id FROM jobs WHERE target_id IN ({})".format(",".join("?" * len(source_ids)) if source_ids else "NULL"), tuple(source_ids))} if source_ids else set()
+        tables = {r["name"] for r in self.db.query("SELECT name FROM sqlite_master WHERE type='table'")}
+        columns = {table: {r["name"] for r in self.db.query(f"PRAGMA table_info({table})")} for table in tables}
+        admin_ids = {r["id"] for r in self.db.query(
+            "SELECT id FROM admin_diagnoses WHERE source_id IN ({})".format(",".join("?" * len(source_ids))),
+            tuple(source_ids))} if source_ids and "admin_diagnoses" in tables and "source_id" in columns.get("admin_diagnoses", set()) else set()
+        dashboard_ids: set[str] = set()
+        if "dashboard_operations" in tables:
+            rows = self.db.query("SELECT id,request_json FROM dashboard_operations")
+            for row in rows:
+                try:
+                    request = loads(row["request_json"], {}) or {}
+                except (TypeError, ValueError):
+                    request = {}
+                requested_sources = {str(s) for s in (request.get("source_ids") or [])}
+                if request.get("source_id"):
+                    requested_sources.add(str(request["source_id"]))
+                if request.get("project_id") == project_id or requested_sources.intersection(source_ids):
+                    dashboard_ids.add(row["id"])
+        purged_runs = 0
+        purged_jobs = 0
+        purged_diagnoses = 0
+        owner_ids = run_ids | jobs | admin_ids
+        with self.db.tx() as cur:
+            if run_ids:
+                marks = ",".join("?" * len(run_ids))
+                for table in ("run_events", "frames", "result_exports", "run_knowledge_text", "run_diagnosis_hints",
+                              "diagnosis_context", "diagnosis_contradictions", "diagnosis_model_requests",
+                              "reasoning_chains", "model_diagnostics", "model_raw", "admin_diagnoses"):
+                    if table in tables and "run_id" in columns.get(table, set()):
+                        cur.execute(f"DELETE FROM {table} WHERE run_id IN ({marks})", tuple(run_ids))
+                        if table in {"diagnosis_context", "diagnosis_contradictions", "diagnosis_model_requests", "reasoning_chains", "model_diagnostics", "model_raw", "admin_diagnoses"}:
+                            purged_diagnoses += cur.rowcount
+                cur.execute(f"DELETE FROM runs WHERE id IN ({marks})", tuple(run_ids))
+                purged_runs = cur.rowcount
+            if owner_ids and "request_baseline_history" in tables:
+                owner_marks = ",".join("?" * len(owner_ids))
+                cur.execute(f"DELETE FROM request_baseline_history WHERE owner IN ({owner_marks})", tuple(owner_ids))
+            if owner_ids and "diagnosis_agent_items" in tables:
+                owner_marks = ",".join("?" * len(owner_ids))
+                cur.execute(f"DELETE FROM diagnosis_agent_items WHERE conversation_id IN ({owner_marks})", tuple(owner_ids))
+            if dashboard_ids:
+                dashboard_marks = ",".join("?" * len(dashboard_ids))
+                if "dashboard_operation_events" in tables:
+                    cur.execute(f"DELETE FROM dashboard_operation_events WHERE operation_id IN ({dashboard_marks})", tuple(dashboard_ids))
+                if "dashboard_operations" in tables:
+                    cur.execute(f"DELETE FROM dashboard_operations WHERE id IN ({dashboard_marks})", tuple(dashboard_ids))
+            for table, column in (("admin_diagnosis_model_requests", "diagnosis_id"), ("admin_diagnosis_exchanges", "diagnosis_id")):
+                if admin_ids and table in tables and column in columns.get(table, set()):
+                    admin_marks = ",".join("?" * len(admin_ids))
+                    cur.execute(f"DELETE FROM {table} WHERE {column} IN ({admin_marks})", tuple(admin_ids))
+            if jobs:
+                marks = ",".join("?" * len(jobs))
+                for table in ("job_events", "job_checkpoints"):
+                    if table in tables:
+                        cur.execute(f"DELETE FROM {table} WHERE job_id IN ({marks})", tuple(jobs))
+                cur.execute(f"DELETE FROM jobs WHERE id IN ({marks})", tuple(jobs))
+                purged_jobs = cur.rowcount
+            if source_ids:
+                marks = ",".join("?" * len(source_ids))
+                for table in ("knowledge_versions", "public_knowledge_entries", "public_knowledge_changes", "public_knowledge_receipts", "source_drafts"):
+                    if table in tables and "source_id" in columns.get(table, set()):
+                        cur.execute(f"DELETE FROM {table} WHERE source_id IN ({marks})", tuple(source_ids))
+                if "source_drafts" in tables and "project_id" in columns.get("source_drafts", set()):
+                    cur.execute("DELETE FROM source_drafts WHERE project_id=?", (project_id,))
+                if "admin_diagnoses" in tables and "source_id" in columns.get("admin_diagnoses", set()):
+                    cur.execute(f"DELETE FROM admin_diagnoses WHERE source_id IN ({marks})", tuple(source_ids))
+                    purged_diagnoses += cur.rowcount
+                if "sources" in tables:
+                    cur.execute(f"DELETE FROM sources WHERE id IN ({marks})", tuple(source_ids))
+            if "projects" in tables:
+                cur.execute("DELETE FROM projects WHERE id=?", (project_id,))
+        removed_files = 0
+        deferred_deletes: list[str] = []
+        for sid in source_ids:
+            self.workspaces.drop(sid)
+            path = self.settings.knowledge_dir / sid
+            if path.exists():
+                try:
+                    shutil.rmtree(path)
+                    removed_files += 1
+                except OSError:
+                    log.warning("项目清理暂缓删除知识库目录：%s", path)
+                    deferred_deletes.append(str(path))
+            self.knowledge_state.forget(sid)
+        for run_id in run_ids:
+            for directory in (self.settings.data_dir / "result-exports", self.settings.data_dir / "tool-results", self.settings.data_dir / "number-provenance"):
+                if directory.is_dir():
+                    encoded = quote(run_id, safe="")
+                    for item in directory.rglob("*"):
+                        if not (item.name.startswith(run_id) or item.name.startswith(encoded)):
+                            continue
+                        try:
+                            if item.is_dir(): shutil.rmtree(item)
+                            else: item.unlink()
+                            removed_files += 1
+                        except OSError:
+                            log.warning("项目清理暂缓删除文件：%s", item)
+                            deferred_deletes.append(str(item))
+        return {"deleted_sources": len(source_ids), "purged_runs": purged_runs, "purged_jobs": purged_jobs,
+                "purged_diagnoses": purged_diagnoses, "removed_files": removed_files, "deferred_deletes": deferred_deletes}
+
     # ---------- 数据源 ----------
     def _source_row(self, row: Any, active_dimension: int | None) -> dict[str, Any]:
         from ..jobs.progress import executed_stages, queue_started_at
@@ -582,6 +719,9 @@ class CatalogService:
     def normalize_options(self, options: dict[str, Any] | None, kind: str | None = None) -> dict[str, Any]:
         """选项的保存形态；给了类型时表范围按类型规整（``normalize_allowlist``：ES 去掉 ``es.``）。会落盘的调用方都要给类型。"""
         options = dict(options or {})
+        chat_model_id = options.get("chat_model_id")
+        if chat_model_id is not None and (not isinstance(chat_model_id, str) or not chat_model_id.strip()):
+            raise ValidationError("chat_model_id 必须是非空字符串或留空")
         raw_allowlist = options.get("allowlist")
         lines = raw_allowlist if isinstance(raw_allowlist, list) else str(raw_allowlist or "").splitlines()
         out: dict[str, Any] = {
@@ -607,6 +747,7 @@ class CatalogService:
             "metadata": options.get("metadata"),
             "metadata_path": options.get("metadata_path") or None,
             "replace_rules": bool(options.get("replace_rules", False)),
+            "chat_model_id": chat_model_id.strip() if isinstance(chat_model_id, str) else None,
         }
         if not 30 <= out["profile_timeout_s"] <= 1800:
             raise ValidationError("描述请求最长等待时间必须是 30 至 1800 秒之间的整数")
@@ -749,15 +890,18 @@ class CatalogService:
             directory = version_dir(self.settings.knowledge_dir, source_id, version["version"])
             if not (directory / "meta.json").is_file():
                 continue
-            ws, _ = self.workspaces.open(source_id, version["version"], expected_dimension=None)
-            for item in user_rules._owned(ws, source_id, None):
-                owner = rule_owner(item.get("tags"))
-                users.add(owner)
-                key = (owner, item["title"])
-                if description_target(item.get("tags")):
-                    descriptions.add(key)
-                else:
-                    rules[key] = rules.get(key, False) or USER_SCOPE_ALL_TAG in (item.get("tags") or [])
+            ws, _ = self.workspaces.open(source_id, version["version"], expected_dimension=None, lease=True)
+            try:
+                for item in user_rules._owned(ws, source_id, None):
+                    owner = rule_owner(item.get("tags"))
+                    users.add(owner)
+                    key = (owner, item["title"])
+                    if description_target(item.get("tags")):
+                        descriptions.add(key)
+                    else:
+                        rules[key] = rules.get(key, False) or USER_SCOPE_ALL_TAG in (item.get("tags") or [])
+            finally:
+                self.workspaces.release(source_id, version["version"])
         return {
             "source_id": source_id, "knowledge_versions": len(versions), "never_built": self._never_built(row),
             "schedule_enabled": parse_schedule(loads(row["schedule_json"], None)).enabled,
@@ -859,13 +1003,14 @@ class CatalogService:
                 raise NotFound(f"知识库版本目录不存在：{source_id} v{version}")
         if not version:
             raise Unprocessable("数据源尚未就绪", code="source_not_ready")
-        ws, meta = self.workspaces.open(source_id, version, expected_dimension=None)
+        ws, meta = self.workspaces.open(source_id, version, expected_dimension=None, lease=True)
         from ..sources.identifier_case import configured_view
         spec = self.source_spec(source_id)
         meta = self.source_instance_meta(source_id, spec, meta)
         ws, meta = configured_view(ws, meta, spec)
         return src, version, ws, meta
 
+    @_leased_workspace_read
     def source_tables(self, source_id: str, version: int | None = None, *, defer_fallback_descriptions: bool = False,
                       table: str | None = None, offset: int = 0, limit: int | None = None,
                       search: str = "", include_columns: bool = True,

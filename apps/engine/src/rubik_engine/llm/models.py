@@ -255,6 +255,7 @@ class ModelService:
             raise rebuild_required("模型名或向量维度发生了变化")
         if self._workspaces is None:
             self._workspaces = WorkspaceCache(self.settings.knowledge_dir,
+                capacity=self.settings.knowledge_cache_capacity,
                 budget_bytes=self.settings.knowledge_cache_budget_bytes, idle_s=self.settings.knowledge_cache_idle_s)
         samples = saved_samples(self.db, self._workspaces, primary)
         key = self.secrets.decrypt(proposed["api_key_enc"]) if proposed.get("api_key_enc") else ""

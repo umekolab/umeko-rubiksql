@@ -159,5 +159,40 @@ async def audit_roles(root, logs, frozen=None):
     assert not errors, errors
 
 
+class ImportBudget(unittest.TestCase):
+    def test_cold_daemon_and_csv(self):
+        bridge = Path(__file__).resolve().parent
+        keys = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+        env = os.environ.copy()
+        for key in keys:
+            env.pop(key, None)
+        env["PYTHONPATH"] = os.pathsep.join(map(str, (bridge, bridge.parent / "engine" / "src")))
+        child = r"""
+import sys, os, tempfile
+from pathlib import Path
+import rubik
+assert all(os.environ.get(k) == '1' for k in sys.argv[1:])
+import relay, shared, ingest
+from rubik_engine.hb.tls import configure_tls
+with tempfile.TemporaryDirectory() as d:
+    root = Path(d)
+    configure_tls(ca_file=None, insecure=False, data_dir=root)
+    source = root / 'example.csv'
+    source.write_text('item,value\na,1\n', encoding='utf8')
+    ingest.convert(source, root / 'example.sqlite')
+assert not {'numpy', 'openpyxl', 'rubiksql_hb'} & sys.modules.keys()
+if sys.platform == 'win32':
+    import psutil
+    process = psutil.Process()
+    before = process.memory_info().private
+    import numpy
+    delta = process.memory_info().private - before
+    print('numpy private bytes', delta)
+    assert delta < 64 * 1024**2, delta
+"""
+        subprocess.run([sys.executable, "-c", child, *keys], env=env, check=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
 if __name__ == '__main__':
     unittest.main()

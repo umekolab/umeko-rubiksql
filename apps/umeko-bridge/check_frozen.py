@@ -5,6 +5,8 @@ Uses only the local fixtures from test_bridge and test_shared.
 import asyncio
 from contextlib import contextmanager, closing
 import csv
+import hashlib
+import hmac
 from http.server import ThreadingHTTPServer
 import json
 import os
@@ -54,9 +56,21 @@ def environment(profile,temp,home,weights,export,url):
 
 def health(home):
     info=json.loads((home/'service.json').read_text('utf8'))
+    token=info.get('token') or os.environ.get('RUBIK_ADMIN_TOKEN')
+    if not token:
+        raise RuntimeError('service descriptor has no legacy token; set RUBIK_ADMIN_TOKEN for host-managed checks')
     with httpx.Client(trust_env=False,timeout=5) as cli:
         return cli.get('http://127.0.0.1:'+str(info['port'])+'/health',
-                       headers={'Authorization':'Bearer '+info['token']}).raise_for_status().json()
+                       headers={'Authorization':'Bearer '+token}).raise_for_status().json()
+
+
+def embed_status(home):
+    """Probe the authenticated relay endpoint used by the engine embedding model."""
+    state=json.loads((home/'bridge.json').read_text('utf8'))
+    token=hmac.new(state['secret'].encode('ascii'),b'rubik-relay-embed-v1',hashlib.sha256).hexdigest()
+    with httpx.Client(trust_env=False,timeout=15) as cli:
+        return cli.get('http://127.0.0.1:'+str(state['ports']['relay'])+'/embed/v1/models',
+                       headers={'Authorization':'Bearer '+token}).raise_for_status().json()
 
 
 def engine_status(home):
@@ -172,11 +186,14 @@ async def exercise(exe,weights,root,home,hb_root=None):
         async with client(job,env,exe,frozen=True) as c:
             await learn(c,path)
             report=health(home)
+            embed=embed_status(home)
             check_homes(home,hb_root or home/'h')
             status=engine_status(home)
             if status!={'/console':404,'/console/':404,'/console/api/status':404,'/console/api/config/meta':404,'/v1/health':200}:
                 raise RuntimeError(status)
             print('code_page',report.get('code_page'),'max_home_length',report.get('max_home_length'))
+            if not embed.get('data'):
+                raise RuntimeError('authenticated embed relay returned no models')
             answer=await tool(c,'ask',question='订单的金额总共是多少？')
             errors=check_index(home)
             if not isinstance(answer,dict) or not answer.get('csv') or '110' not in answer.get('answer',''):

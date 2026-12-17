@@ -160,7 +160,7 @@ asyncio.run(main())"""
     def test_port_and_version(self):
         with relay.bind() as occupied, relay.bind(occupied.getsockname()[1]) as free:
             self.assertNotEqual(occupied.getsockname(),free.getsockname())
-        newer=dict(shared.identity(),version='0.2.0')
+        newer=dict(shared.identity(),version='0.3.0')
         self.assertTrue(shared.compatible(newer,shared.identity()))
         for field in ('model','weights','hb_root'):
             self.assertFalse(shared.compatible(newer,dict(shared.identity(),**{field:'other'})))
@@ -177,7 +177,7 @@ asyncio.run(main())"""
         old=shared.identity()
         root=rubik.resolve_homes().hb_root
         self.assertEqual(old.get('hb_root'),str(root))
-        newer=dict(old,version='0.2.0',hb_home=str(root/'v2'))
+        newer=dict(old,version='0.3.0',hb_home=str(root/'v2'))
         self.assertTrue(shared.compatible(newer,old))
         self.assertFalse(shared.compatible(old,newer))
         self.assertFalse(shared.compatible(dict(old,hb_home=newer['hb_home']),old))
@@ -790,6 +790,7 @@ class Integration(test_shared.SharedTests):
         fake=self.fake()
         env=self.env(fake,'one')
         faults=[]
+        home=self.home
         class Fault(BaseHTTPRequestHandler):
             def log_message(self,*a):
                 pass
@@ -800,7 +801,11 @@ class Integration(test_shared.SharedTests):
                     self.send_error(401)
                     return
                 with httpx.Client(trust_env=False) as cli:
-                    response=cli.post(upstream+'/embeddings',content=body,headers={'Content-Type':'application/json'})
+                    import hmac
+                    state=json.loads((home/'bridge.json').read_bytes())
+                    token=hmac.new(state['secret'].encode('ascii'),b'rubik-relay-embed-v1','sha256').hexdigest()
+                    response=cli.post(upstream+'/embeddings',content=body,
+                                      headers={'Content-Type':'application/json','Authorization':'Bearer '+token})
                 self.send_response(response.status_code)
                 self.send_header('Content-Type','application/json')
                 self.end_headers()
@@ -956,7 +961,7 @@ class Scripted(Integration):
                     version=status['versions']
                     self.assertEqual(version,self.endpoint('/health').json()['versions'])
                     self.assertEqual(version['schema'],36)
-                    self.assertEqual(version['engine'],'0.1.0')
+                    self.assertEqual(version['engine'],'0.2.0')
                     self.assertEqual(version['embed_model'],env['RUBIK_EMBED_MODEL'])
                     print('versions',version)
                     if book_path==file:

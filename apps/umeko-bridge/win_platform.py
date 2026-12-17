@@ -3,6 +3,11 @@
 Also a PyInstaller runtime hook: setuptools can call platform.system()
 before rubik.py is reached.
 """
+import os
+
+for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(key, "1")
+
 import sys
 
 

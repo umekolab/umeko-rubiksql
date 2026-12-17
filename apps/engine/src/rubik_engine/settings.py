@@ -128,6 +128,10 @@ class Settings(BaseSettings):
     knowledge_cache_budget_bytes: int | None = Field(default=None, gt=0)
     #: 空闲多少秒后释放，0 = 不按空闲释放。
     knowledge_cache_idle_s: float = 0
+    knowledge_cache_capacity: int | None = Field(default=None, ge=1)
+    disable_startup_warm: bool = False
+    strict_source_chat_model: bool = False
+    disable_assist_backfill: bool = False
     #: 测试用：让所有模型走 HeavenBase 的 mock gateway（见 hb/llm.py）
     llm_gateway: str = "openai"
 

@@ -9,7 +9,6 @@ from pathlib import Path
 from contextlib import contextmanager, closing
 from itertools import chain
 
-import openpyxl
 
 NUMBER = re.compile(r'[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?')
 
@@ -104,6 +103,8 @@ def sheets(path, csv_info):
         finally:
             book.release_resources()
     elif path.suffix.lower() == '.xlsx':
+        import openpyxl
+
         with closing(openpyxl.load_workbook(path, read_only=True, data_only=True)) as book:
             yield [(sheet.title, sheet.iter_rows(values_only=True), sheet.max_row) for sheet in book]
     else:

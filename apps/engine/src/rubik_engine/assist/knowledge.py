@@ -398,7 +398,9 @@ async def learn_corrections(models: Any, user_rules: Any, owner_key: str, conver
 
     def context(source_id: str) -> tuple[list, list, list, list, Any, Any, Any] | None:
         try:
-            source, ws, meta = user_rules._active(source_id)
+            source = user_rules.catalog.get_source(source_id)
+            if not source.get("active_version"):
+                raise Unprocessable("知识库尚未就绪", code="source_not_ready")
         except (NotFound, Unprocessable):
             return None
         cache = getattr(user_rules, "workspaces", None)

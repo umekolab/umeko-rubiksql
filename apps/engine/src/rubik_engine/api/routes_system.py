@@ -48,6 +48,7 @@ def _deep_health(svc: Services) -> dict:
         "status": "ok", "version": svc.settings.version, "build_version": get_build_version(), "data_dir_writable": _data_dir_writable(svc),
         "capacity": {"limit": cap["limit"], "running": cap["running"]},
         "embedding_active": svc.models.active_embedding() is not None,
+        "open_workspaces": len(getattr(svc.runs.workspaces, "_items", {})),
         "started_at": _started[1] if _started else None, "uptime_s": int(time.monotonic() - _started[0]) if _started else 0,
     }
 

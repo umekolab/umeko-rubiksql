@@ -46,7 +46,8 @@ def build_services(settings: Settings, db: Database) -> Services:
     if stored and stored != secrets.fingerprint and has_encrypted:
         raise SystemExit("RUBIK_SECRET_KEY 已更换，现有配置无法解密；请恢复原密钥或清空数据目录")
     db.set_setting("secret_key_fingerprint", secrets.fingerprint)
-    workspaces = WorkspaceCache(settings.knowledge_dir, budget_bytes=settings.knowledge_cache_budget_bytes, idle_s=settings.knowledge_cache_idle_s)
+    workspaces = WorkspaceCache(settings.knowledge_dir, capacity=settings.knowledge_cache_capacity,
+                                budget_bytes=settings.knowledge_cache_budget_bytes, idle_s=settings.knowledge_cache_idle_s)
     models = ModelService(db, secrets, settings, workspaces=workspaces)
     catalog = CatalogService(db, secrets, settings, workspaces, UploadStore(settings), models)
     documents = DocumentService(settings, catalog, models)
@@ -98,9 +99,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None, *, 
             log.warning("启动时标记 %d 个中断的 run 为失败", interrupted)
         await asyncio.to_thread(services.runs.cleanup)
         await services.jobs.start_async(loop)
-        services.assist.start()
+        services.assist.start(backfill=not settings.disable_assist_backfill)
         janitor = loop.create_task(maintenance())
-        warmup = loop.create_task(finish_pool_task(submit_in_pool("builds", warm_knowledge)))
+        warmup = loop.create_task(finish_pool_task(submit_in_pool("builds", warm_knowledge))) if not settings.disable_startup_warm else None
         documents = getattr(services, 'documents', None)
         if documents is not None:
             documents.start_metadata_detection()
@@ -123,8 +124,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None, *, 
         await close_http_connections()
         await run_in_pool("saves", close_query_pools)
         # 先等预热线程收尾再释放：否则它可能在 close_all 之后又打开一个无人释放的工作区
-        with suppress(Exception):
-            await finish_pool_task(warmup)
+        if warmup is not None:
+            with suppress(Exception):
+                await finish_pool_task(warmup)
         await run_in_pool("saves", services.runs.workspaces.close_all)
         if owns_db:
             await run_in_pool("saves", close_db)

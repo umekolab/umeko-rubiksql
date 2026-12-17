@@ -2,7 +2,7 @@
 import asyncio
 import base64
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -62,7 +62,12 @@ def launch(role,homes):
 def descriptor(root):
     try:
         info=json.loads((root/'service.json').read_text('utf8'))
-        if not (30000<=info['port']<40000 and info['pid']>0 and info['token']):
+        if not (30000<=info['port']<40000 and info['pid']>0):
+            return None
+        # Host-managed daemons deliberately keep their administrator and
+        # session credentials out of the descriptor.  Legacy descriptors
+        # retain the token requirement for backwards compatibility.
+        if not info.get('shared') and not info.get('token'):
             return None
         return info
     except (OSError,ValueError,KeyError,TypeError):
@@ -73,15 +78,20 @@ def address(info):
     return 'http://127.0.0.1:'+str(info['port'])
 
 
-def headers(info):
-    return {'Authorization':'Bearer '+info['token']}
+def headers(info, token=None):
+    token = token or info.get('token') or os.environ.get('RUBIK_SESSION_TOKEN')
+    return {'Authorization':'Bearer '+token} if token else {}
 
 
-def health(client,info):
+def health(client,info,token=None):
     if not info:
         return False
     try:
-        r=client.get(address(info)+'/health',headers=headers(info),timeout=httpx.Timeout(2,connect=.25))
+        r=client.get(address(info)+'/health',headers=headers(info,token),timeout=httpx.Timeout(2,connect=.25))
+        if r.status_code == 401:
+            # A reachable shared daemon with a revoked token is different
+            # from a daemon that is still booting.  Let callers fail fast.
+            return {'_unauthorized': True}
         data=r.json()
         return r.is_success and data['pid']==info['pid'] and data['started']==info['started'] and data
     except (httpx.HTTPError,ValueError,KeyError,TypeError):
@@ -107,30 +117,46 @@ def compatible(info,expected):
     return rank(info)==rank(expected) and all(same_path(k) for k in ('hb_home','executable','interpreter'))
 
 
-def discover(until,homes):
+def discover(until,homes,*,allow_launch=True,token=None):
     root=homes.root
     root.mkdir(parents=True,exist_ok=True)
     expected=identity(homes)
+    unauthorized_since=None
     with httpx.Client(timeout=2,trust_env=False) as client:
         while time.monotonic()<until:
             info=descriptor(root)
-            live=health(client,info)
+            shared_mode=not allow_launch
+            if shared_mode and info and not info.get('shared'):
+                time.sleep(.15)
+                continue
+            live=health(client,info,token)
+            if isinstance(live,dict) and live.get('_unauthorized'):
+                unauthorized_since=unauthorized_since or time.monotonic()
+                if time.monotonic()-unauthorized_since < 2.5:
+                    time.sleep(.1)
+                    continue
+                raise PermissionError('session token rejected')
+            unauthorized_since=None
             if live:
                 if not live.get('exiting'):
-                    if compatible(info,expected):
+                    if shared_mode or compatible(info,expected):
                         return info
-                    try:
-                        client.post(address(info)+'/retire',headers=headers(info))
-                    except httpx.HTTPError:
-                        pass
+                    if not shared_mode:
+                        try:
+                            client.post(address(info)+'/retire',headers=headers(info))
+                        except httpx.HTTPError:
+                            pass
+                time.sleep(.15)
+                continue
+            if not allow_launch:
                 time.sleep(.15)
                 continue
             with FileLock(root/'start.lock',timeout=max(0,until-time.monotonic())):
-                if health(client,descriptor(root)):
+                if health(client,descriptor(root),token):
                     continue
                 launch('launch-daemon',homes)
                 while time.monotonic()<until:
-                    if health(client,descriptor(root)):
+                    if health(client,descriptor(root),token):
                         break
                     time.sleep(.1)
         raise TimeoutError
@@ -204,13 +230,25 @@ async def proxy(ctx,name,args):
         for attempt in range(2):
             connected=False
             try:
-                discovery=asyncio.create_task(asyncio.to_thread(discover,time.monotonic()+60,homes))
+                shared_mode = os.environ.get('RUBIK_SHARED_MODE') == '1' and bool(os.environ.get('RUBIK_SESSION_TOKEN'))
+                # Shared mode never starts a daemon from a stdio adapter. The
+                # host owns its lifetime and may still be writing service.json.
+                if shared_mode:
+                    discovery=asyncio.create_task(asyncio.to_thread(
+                        discover,time.monotonic()+60,homes,
+                        allow_launch=False,
+                        token=os.environ.get('RUBIK_SESSION_TOKEN')))
+                else:
+                    # Preserve the legacy two-argument discovery hook used
+                    # by standalone callers and older acceptance fixtures.
+                    discovery=asyncio.create_task(asyncio.to_thread(
+                        discover,time.monotonic()+60,homes))
                 while not (await asyncio.wait({discovery},timeout=.25))[0]:
                     await notice(ctx,0,BUSY)
                     await asyncio.wait({discovery},timeout=4)
                 info=await discovery
                 connected=True
-                h=headers(info)
+                h=headers(info, os.environ.get('RUBIK_SESSION_TOKEN') if shared_mode else None)
                 h['X-Rubik-Call-Id']=call_id
                 for field in CHAT:
                     h['X-Rubik-'+field]=base64.b64encode(os.environ['RUBIK_CHAT_'+field].encode()).decode()
@@ -236,7 +274,7 @@ async def proxy(ctx,name,args):
 
 
 class Service:
-    def __init__(self):
+    def __init__(self, *, host_managed=False, admin_token=None):
         self.requests=0
         self.calls={}
         self.broken=False
@@ -247,7 +285,93 @@ class Service:
         self.tasks=set()
         self.retiring=False
         self.last=time.monotonic()
-        self.idle=float(os.environ.get('RUBIK_IDLE_SECONDS','600'))
+        self.host_managed=host_managed
+        self.admin_token=admin_token
+        self.session_tokens={}
+        self.session_exports={}
+        self.call_sessions={}
+        self.model_ids={}
+        self.blocked_sessions=set()
+        default_idle='0' if host_managed else '600'
+        self.idle=float(os.environ.get('RUBIK_IDLE_SECONDS',default_idle))
+
+    def ensure_bridge(self):
+        """Create the bridge for admin and pending-delete work before chat arrives."""
+        if self.bridge is None:
+            self.bridge=Bridge(None)
+            if not self.bridge.failed:
+                self.bridge.begin()
+        return self.bridge
+
+    def session_for_token(self, token):
+        if not self.host_managed or not token:
+            return None
+        sid=self.session_tokens.get(token)
+        return None if sid in self.blocked_sessions else sid
+
+    def register_session(self, session_id, token, export_dir=None):
+        if not re.fullmatch(r'[0-9a-f]{12,32}',session_id or ''):
+            raise ValueError('invalid session_id')
+        if not isinstance(token,str) or len(token)<16:
+            raise ValueError('invalid token')
+        if self.admin_token and secrets.compare_digest(token.encode(),self.admin_token.encode()):
+            raise ValueError('admin token cannot be a session token')
+        owner=self.session_tokens.get(token)
+        if owner is not None and owner!=session_id:
+            raise ValueError('token already registered')
+        bridge=self.ensure_bridge()
+        if bridge is None or bridge.failed:
+            raise RuntimeError('bridge unavailable')
+        if not bridge.started.wait(180):
+            raise RuntimeError('bridge startup timeout')
+        register=getattr(bridge,'register_session',None)
+        if register is None:
+            raise RuntimeError('shared session registration unavailable')
+        result=register(session_id, export_dir=export_dir) or {}
+        with bridge.mutex:
+            sessions=bridge.state.setdefault('sessions',{})
+            item=sessions.setdefault(session_id,{})
+            if result.get('project_id') and not item.get('project_id'):
+                item['project_id']=result['project_id']
+            item.setdefault('project_id',item.get('project_id'))
+            item.setdefault('files',{})
+            item.setdefault('runs',{})
+            item.setdefault('run_sources',{})
+            item.setdefault('retired',[])
+            item.setdefault('session_deleted',False)
+            if export_dir:
+                if not isinstance(export_dir,str) or not os.path.isabs(export_dir):
+                    raise ValueError('export_dir must be absolute')
+                export_dir=str(Path(export_dir).resolve())
+                self.session_exports[session_id]=export_dir
+            else:
+                self.session_exports.pop(session_id,None)
+            for old,sid in list(self.session_tokens.items()):
+                if sid==session_id:
+                    self.session_tokens.pop(old,None)
+            self.session_tokens[token]=session_id
+            bridge.persist()
+            return dict(result,session_id=session_id,project_id=item.get('project_id'))
+
+    def revoke_session_token(self, session_id):
+        for token,sid in list(self.session_tokens.items()):
+            if sid==session_id:
+                self.session_tokens.pop(token,None)
+
+    def purge_session(self, session_id):
+        self.revoke_session_token(session_id)
+        bridge=self.ensure_bridge()
+        if bridge is None:
+            return dict(deleted_sources=[],purged_runs=0,purged_jobs=0,
+                        purged_diagnoses=0,removed_files=[],deferred_deletes=[])
+        if not bridge.started.wait(180):
+            raise RuntimeError('bridge startup timeout')
+        purge=getattr(bridge,'delete_session',None)
+        if purge is None:
+            raise RuntimeError('shared session purge unavailable')
+        result=purge(session_id)
+        self.session_exports.pop(session_id,None)
+        return result
 
     async def busy(self):
         try:
@@ -256,8 +380,49 @@ class Service:
             return True
 
     @asynccontextmanager
-    async def lease(self,settings):
-        """Admit compatible sessions together. A pending switch is a FIFO barrier."""
+    async def lease(self,settings,session_id=None):
+        """Admit a call and bind its model route.
+
+        Legacy standalone mode retains its serial model switch semantics for
+        compatibility.  Host-managed mode keeps one relay route per model and
+        therefore admits different sessions concurrently.
+        """
+        if self.host_managed:
+            async with self.lock:
+                if not self.bridge:
+                    self.bridge=Bridge(None)
+                    self.bridge.begin()
+                b=self.bridge
+            if not b.started.is_set():
+                await asyncio.to_thread(b.started.wait,180)
+            if b.failed:
+                raise RuntimeError('bridge startup failed')
+            def bind_session():
+                scope=b.session_scope(session_id) if session_id else nullcontext()
+                with scope:
+                    ensure=getattr(b,'ensure_chat_model',None)
+                    model_id=ensure(settings) if ensure else None
+                    if session_id:
+                        try:
+                            b.state['project']
+                        except KeyError:
+                            project=b.api('/projects', {'name':'Session-'+session_id})['id']
+                            b.state['project']=project
+                            session=b.state.get('sessions',{}).get(session_id)
+                            if session is not None:
+                                session['project_id']=project
+                            b.persist()
+                    return model_id
+            model_id=await asyncio.to_thread(bind_session)
+            self.model_ids[settings]=model_id
+            if session_id and model_id and hasattr(b,'rebind_session_chat'):
+                await asyncio.to_thread(b.rebind_session_chat,session_id,model_id)
+            self.active+=1
+            try:
+                yield b
+            finally:
+                self.active-=1
+            return
         ticket=object()
         self.queue.append(ticket)
         try:
@@ -290,34 +455,45 @@ class Service:
             self.active-=1
 
     def dead(self):
-        if self.bridge and any(child.poll() is not None for child in self.bridge.children):
+        engine = (getattr(self.bridge,'role_children',{}) or {}).get('engine') if self.bridge else None
+        if engine is not None and engine.poll() is not None:
             self.broken=self.retiring=True
         return self.broken
 
-    async def perform(self,settings,name,args,admitted):
+    async def perform(self,settings,name,args,admitted,session_id=None):
         try:
             if self.dead():
                 return error(name)
-            if self.bridge and name in ('data_status','list_data'):
+            if self.bridge and name in ('data_status','list_data') and not self.host_managed:
                 admitted.set()
-                return await self.invoke(self.bridge,name,args)
-            async with self.lease(settings) as b:
+                return await self.invoke(self.bridge,name,args,session_id,self.model_ids.get(settings))
+            async with self.lease(settings,session_id) as b:
                 admitted.set()
-                return await self.invoke(b,name,args)
+                # lease() establishes the per-session route before the worker
+                # starts. Resolve its id after admission to avoid a stale
+                # pre-lease lookup during the first call.
+                return await self.invoke(b,name,args,session_id,self.model_ids.get(settings))
         except Exception:
             return error(name)
         finally:
             self.last=time.monotonic()
 
-    async def invoke(self,b,name,args):
+    async def invoke(self,b,name,args,session_id=None,model_id=None):
         from contract import status
         if self.dead():
             return error(name)
-        if name=='data_status':
-            value=await asyncio.to_thread(status,b,**args)
+        if session_id:
+            context=b.session_scope(session_id)
         else:
-            method={'add_data_file':b.add,'list_data':b.listing,'ask':b.ask}[name]
-            value=await asyncio.to_thread(method,**args)
+            context=nullcontext()
+        model_context=getattr(b,'chat_model_scope',None)
+        model_bind=model_context(model_id) if model_context and model_id else nullcontext()
+        with context, model_bind:
+            if name=='data_status':
+                value=await asyncio.to_thread(status,b,**args)
+            else:
+                method={'add_data_file':b.add,'list_data':b.listing,'ask':b.ask}[name]
+                value=await asyncio.to_thread(method,**args)
         if b.failed or self.dead():
             self.retiring=True
             return error(name)
@@ -340,19 +516,41 @@ class Service:
     async def dispatch(self,ctx,name,args):
         from contract import Call
         h=ctx.request_context.request.headers
+        auth=h.get('authorization','')
+        token=auth[7:] if auth.lower().startswith('bearer ') else ''
+        session_id=self.session_for_token(token)
+        if self.host_managed and (not session_id or session_id in self.blocked_sessions):
+            return error(name)
         settings=tuple(base64.b64decode(h['X-Rubik-'+field]).decode() for field in CHAT)
         ident=h.get('X-Rubik-Call-Id') or secrets.token_urlsafe()
         admitted=asyncio.Event()
         call=None
         if name=='ask':
             call=Call()
-            args.update(call=call,export_dir=base64.b64decode(h.get('X-Rubik-Export-Dir','')).decode())
-        task=asyncio.create_task(self.perform(settings,name,args,admitted))
+            try:
+                requested=base64.b64decode(h.get('X-Rubik-Export-Dir','')).decode()
+            except (ValueError,UnicodeError):
+                requested=''
+            fallback=Path(resolve_homes().root)/'exports'/session_id if session_id else Path(resolve_homes().root)/'exports'
+            allowed=self.session_exports.get(session_id) if session_id else None
+            if allowed and requested:
+                try:
+                    same=os.path.normcase(str(Path(requested).resolve()))==os.path.normcase(allowed)
+                except (OSError,RuntimeError,ValueError):
+                    same=False
+            else:
+                same=False
+            args.update(call=call,export_dir=(allowed if same else str(fallback)) if session_id else requested)
+        if ident in self.calls:
+            return error(name)
+        task=asyncio.create_task(self.perform(settings,name,args,admitted,session_id))
         self.calls[ident]=(task,admitted,call)
+        self.call_sessions[ident]=session_id
         self.tasks.add(task)
         def finished(t):
             self.tasks.discard(t)
             self.calls.pop(ident,None)
+            self.call_sessions.pop(ident,None)
         task.add_done_callback(finished)
         start=time.monotonic()
         try:
@@ -383,7 +581,7 @@ class Service:
                 return
             if self.requests or self.tasks or await self.busy():
                 self.last=time.monotonic()
-            elif not self.requests and not self.tasks and (self.retiring or time.monotonic()-self.last>=self.idle):
+            elif not self.requests and not self.tasks and (self.retiring or (self.idle>0 and time.monotonic()-self.last>=self.idle)):
                 server.should_exit=True
 
     async def handle_http(self,app,request,scope,receive,send):
@@ -406,7 +604,34 @@ class Service:
             self.last=time.monotonic()
 
 
-async def daemon():
+def _read_admin_token():
+    """Read exactly one bounded JSON line and close stdin immediately."""
+    try:
+        raw=sys.stdin.buffer.readline(8193)
+        sys.stdin.close()
+        # ``communicate`` commonly closes the pipe without a final newline.
+        # readline() still gives us the complete bounded payload in that case.
+        if not raw or len(raw)>8192:
+            return None
+        value=json.loads(raw.decode('utf8'))
+        token=value.get('admin_token') if isinstance(value,dict) else None
+        return token if isinstance(token,str) and len(token)>=16 else None
+    except (OSError,UnicodeError,ValueError,AttributeError):
+        try:
+            sys.stdin.close()
+        except OSError:
+            pass
+        return None
+
+
+async def daemon(host_managed=False):
+    admin_token=_read_admin_token() if host_managed else None
+    if host_managed and not admin_token:
+        raise SystemExit(2)
+    if host_managed:
+        os.environ['RUBIK_SHARED_MODE']='1'
+        os.environ['RUBIK_STRICT_SOURCE_CHAT_MODEL']='1'
+        os.environ['RUBIK_DISABLE_ASSIST_BACKFILL']='1'
     homes=resolve_homes()
     if homes is None:
         return
@@ -417,27 +642,92 @@ async def daemon():
     from starlette.responses import JSONResponse
     from starlette.requests import Request
     from contract import versions
-    service=Service()
+    service=Service(host_managed=host_managed,admin_token=admin_token)
     app=tools(service.dispatch).streamable_http_app(stateless_http=True)
 
     async def authorized(scope,receive,send):
         if scope['type']!='http':
             return await app(scope,receive,send)
-        request=Request(scope)
-        if not secrets.compare_digest(request.headers.get('authorization','').encode(),('Bearer '+info['token']).encode()):
+        request=Request(scope,receive)
+        raw_auth=request.headers.get('authorization','')
+        presented=raw_auth[7:] if raw_auth.lower().startswith('bearer ') else ''
+        admin=bool(host_managed and admin_token and
+                   secrets.compare_digest(presented.encode(),admin_token.encode()))
+        session_id=service.session_for_token(presented) if host_managed else None
+        legacy=bool(not host_managed and info.get('token') and
+                    secrets.compare_digest(presented.encode(),info['token'].encode()))
+        authenticated=admin or bool(session_id) or legacy
+        if not authenticated:
             response=JSONResponse({},401)
         elif request.url.path=='/health' and request.method=='GET':
             exiting=service.dead() or service.retiring or server.should_exit
+            bridge=service.bridge
+            engine_health={}
+            if bridge and getattr(bridge,'url',None):
+                try:
+                    engine_health=bridge.api('/health') or {}
+                except Exception:
+                    engine_health={}
             response=JSONResponse(dict(pid=info['pid'],started=info['started'],exiting=exiting,
+                shared=host_managed,
                 max_home_length=MAX_HOME_LENGTH,max_hb_home_length=MAX_HB_HOME_LENGTH,
                 code_page=code_page(),endpoint_checks=getattr(service.bridge,"endpoint_checks",0),
+                embed_running=bool(getattr(getattr(bridge,'relay',None),'embed_proc',None)
+                                   and getattr(bridge.relay.embed_proc,'poll',lambda: 1)() is None),
+                open_workspaces=int(engine_health.get('open_workspaces',0) or 0),
                 versions=versions(root,service.bridge)))
         elif request.url.path=='/retire' and request.method=='POST':
-            service.retiring=True
-            response=JSONResponse({},202)
+            if host_managed and not admin:
+                response=JSONResponse({},403)
+            else:
+                service.retiring=True
+                response=JSONResponse({},200 if host_managed else 202)
+        elif request.url.path=='/admin/sessions' and request.method=='POST':
+            if not host_managed or not admin:
+                response=JSONResponse({},403 if authenticated else 401)
+            else:
+                try:
+                    body=await request.json()
+                    result=await asyncio.to_thread(service.register_session,
+                        body.get('session_id'),body.get('token'),body.get('export_dir'))
+                    response=JSONResponse(result,200)
+                except (ValueError,TypeError,AttributeError):
+                    response=JSONResponse({},400)
+                except Exception:
+                    response=JSONResponse({},503)
+        elif request.url.path.startswith('/admin/sessions/') and request.method=='DELETE':
+            if not host_managed or not admin:
+                response=JSONResponse({},403 if authenticated else 401)
+            else:
+                suffix=request.url.path[len('/admin/sessions/'):]
+                if suffix.endswith('/token'):
+                    sid=suffix[:-6]
+                    if not re.fullmatch(r'[0-9a-f]{12,32}',sid):
+                        response=JSONResponse({},400)
+                        await response(scope,receive,send)
+                        return
+                    service.revoke_session_token(sid)
+                    response=JSONResponse({},200)
+                else:
+                    if not re.fullmatch(r'[0-9a-f]{12,32}',suffix):
+                        response=JSONResponse({},400)
+                        await response(scope,receive,send)
+                        return
+                    try:
+                        result=await asyncio.to_thread(service.purge_session,suffix)
+                        response=JSONResponse(result,200)
+                    except Exception:
+                        response=JSONResponse({},500)
         elif request.url.path.startswith('/cancel/') and request.method=='POST':
-            await service.cancel(request.url.path.split('/')[-1])
-            response=JSONResponse({},202)
+            ident=request.url.path.split('/')[-1]
+            owner=service.call_sessions.get(ident) if hasattr(service,'call_sessions') else None
+            if host_managed and (not session_id or owner != session_id):
+                response=JSONResponse({},403)
+            else:
+                await service.cancel(ident)
+                response=JSONResponse({},200 if host_managed else 202)
+        elif host_managed and admin and request.url.path.startswith('/mcp'):
+            response=JSONResponse({},403)
         elif service.dead() or service.retiring or server.should_exit:
             response=JSONResponse({},404)
         else:
@@ -445,14 +735,23 @@ async def daemon():
         await response(scope,receive,send)
 
     root.mkdir(parents=True,exist_ok=True)
+    if host_managed:
+        try:
+            queued=json.loads((root/'pending-deletes.json').read_text('utf8'))
+            service.blocked_sessions.update(
+                sid for sid in queued if isinstance(sid,str) and re.fullmatch(r'[0-9a-f]{12,32}',sid))
+        except (OSError,ValueError,TypeError):
+            pass
     with FileLock(root/'bridge.lock',timeout=55):
         with FileLock(root/'publish.lock',timeout=10):
             with httpx.Client(timeout=2,trust_env=False) as client:
-                if health(client,descriptor(root)):
+                if health(client,descriptor(root),admin_token):
                     return
             sock=bind()
-            info=dict(identity(homes),token=secrets.token_urlsafe(32),pid=os.getpid(),
-                      started=time.time(),port=sock.getsockname()[1])
+            info=dict(identity(homes),pid=os.getpid(),started=time.time(),
+                      port=sock.getsockname()[1],shared=host_managed)
+            if not host_managed:
+                info['token']=secrets.token_urlsafe(32)
             server=uvicorn.Server(uvicorn.Config(authorized,log_level='critical',access_log=False,
                                                 timeout_graceful_shutdown=2))
             task=asyncio.create_task(server.serve(sockets=[sock]))
@@ -462,6 +761,28 @@ async def daemon():
                 await asyncio.sleep(.02)
             service.last=time.monotonic()
             save(descriptor_file,info)
+            if host_managed:
+                # Umeko writes this queue while the daemon is stopped.  Start
+                # the bridge before admitting calls so a deletion cannot be
+                # bypassed by a newly connected session.
+                pending_file=root/'pending-deletes.json'
+                try:
+                    pending=json.loads(pending_file.read_text('utf8')) if pending_file.exists() else []
+                    pending=[sid for sid in pending if isinstance(sid,str) and re.fullmatch(r'[0-9a-f]{12,32}',sid)]
+                except (OSError,ValueError):
+                    pending=[]
+                for sid in list(pending):
+                    try:
+                        await asyncio.to_thread(service.purge_session,sid)
+                    except Exception:
+                        continue
+                    pending.remove(sid)
+                    save(pending_file,pending)
+                    service.blocked_sessions.discard(sid)
+                if pending:
+                    save(pending_file,pending)
+                else:
+                    pending_file.unlink(missing_ok=True)
         watch=asyncio.create_task(service.idle_watch(server))
         try:
             await task
@@ -509,6 +830,15 @@ def main():
             raise SystemExit(1)
         launch('daemon',homes)
     elif sys.argv[1:2]==['daemon']:
-        asyncio.run(daemon())
+        args=sys.argv[2:]
+        host_managed=bool(args and args[0]=='--host-managed')
+        if host_managed:
+            if len(args)>1:
+                os.environ['RUBIK_HOME']=args[1]
+        elif args:
+            # Preserve the legacy explicit-home invocation used by the
+            # desktop launcher and frozen tests.
+            os.environ.setdefault('RUBIK_HOME',args[0])
+        asyncio.run(daemon(host_managed))
     else:
         stdio()

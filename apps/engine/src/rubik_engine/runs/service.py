@@ -691,6 +691,45 @@ class RunService:
             return {"status": "cancelled"}
         return {"status": row["status"]}
 
+    async def cancel_project(self, project_id: str, source_ids: list[str] | None = None,
+                             timeout: float = 15.0) -> dict[str, Any]:
+        """Cancel every live run owned by a project before durable purge.
+
+        Source-scoped historical runs are included because retired sources may
+        no longer be linked to the project row.  Cancellation is cooperative
+        for model wording and cursor-save tasks, with a bounded wait so purge
+        admission can never hang indefinitely.
+        """
+        source_set = {str(s) for s in (source_ids or ()) if s}
+        rows = self.db.query("SELECT id, project_id, scope_json FROM runs WHERE project_id = ?", (project_id,))
+        run_ids = {row["id"] for row in rows}
+        if source_set:
+            for row in self.db.query("SELECT id, scope_json FROM runs"):
+                try:
+                    scope = loads(row["scope_json"], {}) or {}
+                except (TypeError, ValueError):
+                    scope = {}
+                if source_set.intersection(str(s) for s in (scope.get("source_ids") or ())):
+                    run_ids.add(row["id"])
+        for run_id in run_ids:
+            try:
+                self.cancel(run_id)
+            except NotFound:
+                pass
+        deadline = asyncio.get_running_loop().time() + max(0.0, timeout)
+        while True:
+            with self._lock:
+                active = set(self._tasks) | set(getattr(self, "_auxiliary", {})) | set(getattr(self, "_result_saves", {}))
+            active.update(getattr(self, "_suspended", {}))
+            pending = active.intersection(run_ids)
+            if not pending:
+                break
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(.05, remaining))
+        return {"run_ids": sorted(run_ids), "pending": sorted(pending)}
+
     # ---------- 执行 ----------
     def _hold_suspended(self, run_id: str, runner: ToolRunner, scope: Scope, policy) -> None:
         self._suspended[run_id] = (runner, scope, policy)

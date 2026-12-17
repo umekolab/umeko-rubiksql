@@ -93,6 +93,12 @@ class RebuildIn(BaseModel):
 class RenameIn(BaseModel):
     name: str
 
+class SourceOptionsPatchIn(BaseModel):
+    chat_model_id: str | None = None
+
+class ProjectDeleteIn(BaseModel):
+    extra_source_ids: list[str] = []
+
 
 class ScheduleIn(BaseModel):
     """自动重建计划：enabled 开关；every_days 每隔几天（1–365）；time 为本地 HH:MM；start_date 首次执行日期 YYYY-MM-DD（开启且缺省时取今天）。"""
@@ -127,9 +133,51 @@ def rename_project(project_id: str, body: RenameIn, svc: Services = Depends(serv
     return svc.catalog.rename_project(project_id, body.name)
 
 
-@router.delete("/projects/{project_id}", status_code=204)
-def delete_project(project_id: str, svc: Services = Depends(services)) -> None:
-    svc.catalog.delete_project(project_id)
+@router.delete("/projects/{project_id}", response_model=None)
+async def delete_project(project_id: str, request: Request, body: ProjectDeleteIn | None = None,
+                         purge_history: bool = Query(False), extra_source_ids: list[str] = Query(default=[]),
+                         svc: Services = Depends(services)) -> dict | Response:
+    if not purge_history:
+        svc.catalog.delete_project(project_id)
+        return Response(status_code=204)
+    # Stop every in-memory owner before CatalogService removes its durable
+    # rows.  The source list is captured first so retired/unlinked sources
+    # supplied through extra_source_ids are covered as well.
+    source_ids = {str(row["id"]) for row in svc.catalog.list_sources(project_id)}
+    from ..errors import Conflict
+    import re
+
+    requested_extra = [*(body.extra_source_ids if body else []), *extra_source_ids]
+    for sid in requested_extra:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", sid):
+            raise Conflict("无效的数据源标识")
+        owner = svc.catalog.db.one("SELECT project_id FROM sources WHERE id=?", (sid,))
+        if owner and owner["project_id"] != project_id:
+            raise Conflict("数据源不属于此项目")
+        source_ids.add(sid)
+
+    async def settle():
+        for sid in source_ids:
+            svc.assist.cancel_source(sid)
+        active = {"queued", "running", "pausing", "paused", "cancelling"}
+        jobs = [job["id"] for job in svc.jobs.list(limit=-1)
+                if job.get("target_id") in source_ids and job.get("status") in active]
+        for jid in jobs:
+            svc.jobs.cancel(jid)
+        runs, *assist = await asyncio.gather(
+            svc.runs.cancel_project(project_id, sorted(source_ids)),
+            *(svc.assist.wait_source_cancelled(sid) for sid in source_ids),
+        )
+        if runs["pending"] or not all(assist):
+            raise Conflict("项目仍有任务运行，请稍后重试")
+        while any(svc.jobs.get(jid, tail=0)["status"] in active for jid in jobs):
+            await asyncio.sleep(.05)
+
+    try:
+        await asyncio.wait_for(settle(), timeout=15)
+    except TimeoutError as exc:
+        raise Conflict("等待项目任务停止超时") from exc
+    return svc.catalog.purge_project(project_id, extra_source_ids=requested_extra)
 
 
 @router.patch("/projects/{project_id}/assist")
@@ -278,6 +326,11 @@ def rebuild_source(source_id: str, body: RebuildIn, svc: Services = Depends(serv
 @router.patch("/sources/{source_id}")
 def rename_source(source_id: str, body: RenameIn, svc: Services = Depends(services)) -> dict:
     return svc.catalog.rename_source(source_id, body.name)
+
+@router.patch("/sources/{source_id}/options")
+def update_source_options(source_id: str, body: SourceOptionsPatchIn, svc: Services = Depends(services)) -> dict:
+    svc.catalog.update_source_options(source_id, body.model_dump(exclude_none=True))
+    return svc.catalog.get_source(source_id)
 
 
 @router.patch("/sources/{source_id}/schedule")

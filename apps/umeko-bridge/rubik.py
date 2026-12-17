@@ -1,9 +1,17 @@
 """Shared data bridge and process entry points."""
 import sys
+import os
+
+# Keep numerical libraries from reserving one thread arena per logical CPU.
+# This module is imported by the frozen stdio/daemon entry point before any
+# engine or third-party import, so the defaults must be set at module import.
+for _thread_env in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS',
+                    'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
+    os.environ.setdefault(_thread_env, '1')
+
 if sys.platform == 'win32' and not getattr(sys, 'frozen', False):
     import win_platform  # Frozen builds install this as a runtime hook.
 
-import os
 os.environ['PYTHON_DOTENV_DISABLED'] = '1'
 import json
 import logging
@@ -11,6 +19,9 @@ import multiprocessing
 from pathlib import Path
 import random
 import re
+import contextvars
+from contextlib import contextmanager, nullcontext
+from datetime import datetime
 from cryptography.fernet import Fernet
 from relay import Relay, bypass, validate_url
 from concurrent.futures import ThreadPoolExecutor
@@ -52,6 +63,39 @@ MAX_WEIGHTS_LENGTH = 259 - 15
 _PATH_LIMITS = {'RUBIK_HB_HOME': MAX_HB_HOME_LENGTH,
                 'RUBIK_HOME': MAX_HOME_LENGTH, 'RUBIK_WEIGHTS': MAX_WEIGHTS_LENGTH,
                 'RUBIK_EXPORT_DIR': MAX_EXPORT_DIR_LENGTH}
+
+_EXPORT_FORBIDDEN = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_EXPORT_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
+    f"{prefix}{i}" for prefix in ("COM", "LPT") for i in range(1, 10)
+}
+
+
+def _utf16_units(value):
+    """Return the Windows filename length in UTF-16 code units."""
+    return len(value.encode('utf-16-le', errors='surrogatepass')) // 2
+
+
+def export_filename(name, when=None, suffix=None):
+    """Build a short, readable and collision-resistant result filename.
+
+    The complete filename is capped at 55 UTF-16 code units.  ``suffix`` is
+    injectable for deterministic tests, while production callers use a fresh
+    four-hex nonce for same-second exports.
+    """
+    stem = Path(str(name or '')).stem
+    stem = _EXPORT_FORBIDDEN.sub('_', stem)
+    stem = stem.rstrip(' .') or '数据'
+    if stem.upper().split('.')[0] in _EXPORT_RESERVED:
+        stem = '_' + stem
+    stamp = (when or datetime.now()).strftime('%Y%m%d_%H%M%S')
+    nonce = (suffix or secrets.token_hex(2)).lower()[:4]
+    tail = f'_结果_{stamp}_{nonce}.csv'
+    # Keep the readable part, but reserve room for the fixed suffix in UTF-16
+    # units rather than Python code points so astral characters are bounded.
+    room = max(1, 55 - _utf16_units(tail))
+    while _utf16_units(stem) > room:
+        stem = stem[:-1]
+    return stem + tail
 
 
 def code_page():
@@ -153,6 +197,72 @@ def save(path, value):
         tmp.unlink(missing_ok=True)
 
 
+class SessionState(dict):
+    """Dict-compatible bridge state with per-thread session overlays.
+
+    The legacy single-home view remains the base mapping.  Host-managed
+    requests select a session through ``Bridge.session_scope`` and all legacy
+    file/run/project lookups transparently resolve to that session's mapping.
+    Session overlays are independent, allowing concurrent asks to wait on
+    different model endpoints without swapping shared dictionaries.
+    """
+    _session_keys = frozenset(('files', 'runs', 'run_sources', 'project', 'retired'))
+
+    def __init__(self, value=None):
+        super().__init__(value or {})
+        self._active = contextvars.ContextVar('rubik_session_state', default=None)
+
+    def _target(self, key):
+        active = self._active.get()
+        if active is not None and key in self._session_keys:
+            return active
+        return self
+
+    def __getitem__(self, key):
+        target = self._target(key)
+        if target is self:
+            return super().__getitem__(key)
+        return target[key]
+
+    def __setitem__(self, key, value):
+        target = self._target(key)
+        if target is self:
+            return super().__setitem__(key, value)
+        target[key] = value
+
+    def __delitem__(self, key):
+        target = self._target(key)
+        if target is self:
+            return super().__delitem__(key)
+        del target[key]
+
+    def get(self, key, default=None):
+        target = self._target(key)
+        if target is self:
+            return super().get(key, default)
+        return target.get(key, default)
+
+    def setdefault(self, key, default=None):
+        target = self._target(key)
+        if target is self:
+            return super().setdefault(key, default)
+        return target.setdefault(key, default)
+
+    def pop(self, key, *args):
+        target = self._target(key)
+        if target is self:
+            return super().pop(key, *args)
+        return target.pop(key, *args)
+
+    @contextmanager
+    def activate(self, session):
+        token = self._active.set(session)
+        try:
+            yield
+        finally:
+            self._active.reset(token)
+
+
 def message(error):
     return error.get('message', str(error)) if isinstance(error, dict) else str(error)
 
@@ -166,21 +276,38 @@ def blocking(job):
 
 
 def bind_services(services, chat, embedding):
-    """Hold incompatible jobs until the bridge can verify or replace the endpoint."""
+    """Pause stale work and clear relay rows on engine restart.
+
+    Chat credentials are rebound per session by the bridge after a fresh
+    request. Updating every persisted row here would leak the first session's
+    key into another session.
+    """
     models = services.models
-    for item in models.list_chat():
-        models.update_chat(item.id, chat)
+    shared = os.environ.get('RUBIK_SHARED_MODE') == '1'
+    if not shared:
+        # Preserve the standalone v0.1 contract. Shared mode deliberately
+        # clears stale relay rows and rebinds them per session.
+        for item in models.list_chat():
+            models.update_chat(item.id, chat)
+    else:
+        with models.db.tx() as cur:
+            cur.execute("UPDATE jobs SET status='paused' WHERE kind='source_build' "
+                        "AND status IN ('queued','running','pausing')")
+            cur.execute("DELETE FROM chat_models WHERE base_url LIKE ?", ('http://127.0.0.1:%/relay/%',))
     for item in models.list_embeddings():
         if item.is_active:
             if item.model != embedding['model'] or item.base_url != embedding['base_url']:
                 for job in services.jobs.list(limit=-1):
-                    if job['kind'] in ('source_build','embedding_rebuild') and job['status'] in ('queued','running'):
+                    if job['kind'] in ('source_build','embedding_rebuild') and job['status'] in (
+                            'queued','running','pausing'):
                         services.jobs.pause(job['id'])
         elif item.model == embedding['model'] and item.base_url != embedding['base_url']:
             models.update_embedding(item.id, dict(base_url=embedding['base_url']))
 
 
 class Bridge:
+    strict_source_chat_model = False
+
     def __init__(self, chat=None):
         self.chat = chat
         self.pending = {}
@@ -209,14 +336,25 @@ class Bridge:
                 except OSError as exc:
                     print('temporary file cleanup deferred',type(exc).__name__,file=sys.stderr)
         self.path = self.root/'bridge.json'
-        self.state = json.loads(self.path.read_text('utf8')) if self.path.exists() else {
+        raw_state = json.loads(self.path.read_text('utf8')) if self.path.exists() else {
             'secret': Fernet.generate_key().decode('ascii'), 'files': {}, 'runs': {}, 'ports': {}}
+        self.state = SessionState(raw_state)
         if re.fullmatch(r'[A-Za-z0-9_-]{43}',self.state['secret']):
             self.state['secret']+='='
         self.relay=None
         self.chat_gate=threading.RLock()
+        self.rebound = {}
+        self.model_lock = threading.RLock()
+        self.chat_model_id=None
+        self.chat_models={}
+        self._chat_model_active = contextvars.ContextVar('rubik_chat_model_id', default=None)
+        self.strict_source_chat_model = (os.environ.get('RUBIK_STRICT_SOURCE_CHAT_MODEL') == '1'
+                                         or os.environ.get('RUBIK_SHARED_MODE') == '1')
         self.engine_version=None
         self.state.setdefault('retired',[])
+        self.state.setdefault('run_sources',{})
+        self.state.setdefault('sessions',{})
+        self.state.setdefault('delete_retries',[])
         self.pins = {}
         logging.getLogger('httpx').setLevel(logging.WARNING)
         self.http = httpx.Client(trust_env=False, timeout=180)
@@ -224,8 +362,9 @@ class Bridge:
         self.closing = threading.Event()
         self.importing = set()
         self.worker = self.boot = None
-        self.state.pop('rebuild',None)
-        for row in self.state['files'].values():
+        self.role_children = {}
+        groups = [self.state, *self.state['sessions'].values()]
+        for row in (r for group in groups for r in group['files'].values()):
             row.setdefault('engine_id',row.get('source'))
             if row.get('error') and row['error'] not in (FILE_ERROR,BUILD_ERROR):
                 row['error'] = BUILD_ERROR if row.get('job') else FILE_ERROR
@@ -242,6 +381,164 @@ class Bridge:
         with self.mutex:
             save(self.path, self.state)
 
+    def session_scope(self, session_id):
+        """Bind a host-managed session to the current async/thread context."""
+        if not session_id:
+            return nullcontext()
+        with self.mutex:
+            session = self.state.get('sessions', {}).get(session_id)
+            if session is None:
+                raise ValueError('unknown session')
+            session.setdefault('files', {})
+            session.setdefault('runs', {})
+            session.setdefault('run_sources', {})
+            session.setdefault('retired', [])
+            session.setdefault('project_id', session.get('project_id'))
+        return self.state.activate(session)
+
+    def register_session(self, session_id, *, export_dir=None):
+        """Create the token-free persistent session envelope.
+
+        Registration is allowed while the shared bridge is dormant.  The
+        first authenticated tool call binds credentials and materializes the
+        engine project, so no chat key is needed in the admin request.
+        """
+        with self.mutex:
+            sessions=self.state.setdefault('sessions',{})
+            session=sessions.setdefault(session_id,{})
+            session['session_id'] = session_id
+            session.setdefault('files',{})
+            session.setdefault('runs',{})
+            session.setdefault('run_sources',{})
+            session.setdefault('retired',[])
+            if not session.get('project_id'):
+                session['project_id'] = self.api('/projects', {'name': 'Session-' + session_id})['id']
+            session['project'] = session['project_id']
+            self.persist()
+            return dict(session_id=session_id,project_id=session.get('project_id'))
+
+    def _ensure_project(self):
+        project = self.state.get('project')
+        if project or not getattr(self, 'url', None):
+            return project
+        project = self.api('/projects', {'name':'Cowork'})['id']
+        self.state['project'] = project
+        active = self.state._active.get()
+        if active is not None:
+            active['project_id'] = project
+        self.persist()
+        return project
+
+    def ensure_session_project(self, session_id):
+        with self.session_scope(session_id):
+            self.started.wait(180)
+            project = self._ensure_project()
+            return project
+
+    @contextmanager
+    def chat_model_scope(self, model_id):
+        token = self._chat_model_active.set(model_id)
+        try:
+            yield
+        finally:
+            self._chat_model_active.reset(token)
+
+    def active_chat_model_id(self):
+        return self._chat_model_active.get() or (None if self.strict_source_chat_model else self.chat_model_id)
+
+    def rebind_session_chat(self, session_id, model_id):
+        """Bind a reconnecting session's persisted sources to a fresh route."""
+        if not model_id or not session_id:
+            return
+        with self.mutex:
+            session = self.state.get('sessions', {}).get(session_id)
+            rows = list((session or {}).get('files', {}).values())
+            if self.rebound.get(session_id) == model_id:
+                return
+            first = session_id not in self.rebound
+        for row in rows:
+            sid = row.get('engine_id')
+            if row.get('converting'):
+                row['chat_model_id'] = model_id
+                continue
+            if not sid:
+                continue
+            self.api('/sources/'+sid+'/options', {'chat_model_id':model_id}, 'PATCH')
+            row['chat_model_id'] = model_id
+        with self.mutex:
+            if session is not None:
+                self.rebound[session_id] = model_id
+                if first:
+                    with self.session_scope(session_id):
+                        for row in rows:
+                            if row.get('converting'):
+                                self.schedule(Path(row['path']), row)
+                self.persist()
+
+    def delete_session(self, session_id):
+        """Purge a host-managed session and its engine/data artifacts.
+
+        Engine-side history deletion is authoritative.  Local SQLite and
+        export paths are removed after the API call, with locked paths queued
+        for the normal retirement collector.
+        """
+        with self.mutex:
+            session = self.state.get('sessions', {}).get(session_id)
+            if not session:
+                return dict(deleted_sources=0, purged_runs=0, purged_jobs=0,
+                            purged_diagnoses=0, removed_files=0, deferred_deletes=[])
+            self.rebound.pop(session_id, None)
+            files = session.setdefault('files', {})
+            source_ids = {r.get('engine_id') or r.get('source') for r in files.values()
+                          if r.get('engine_id') or r.get('source')}
+            source_ids.update(r.get('engine_id') for r in session.setdefault('retired', [])
+                              if r.get('engine_id'))
+            project_id = session.get('project_id')
+            run_ids = set(session.setdefault('runs',{}))
+            source_ids.update(session.get('past_sources', []))
+        result = dict(deleted_sources=len(source_ids), purged_runs=len(run_ids),
+                      purged_jobs=0, purged_diagnoses=0, removed_files=0, deferred_deletes=[])
+        if project_id:
+            if not self.started.wait(15) or self.failed or not getattr(self, 'url', None):
+                raise RuntimeError(START_ERROR)
+            payload = {'extra_source_ids': sorted(source_ids)}
+            result.update(self.api('/projects/'+project_id+'?purge_history=true', payload, 'DELETE'))
+        elif source_ids:
+            raise RuntimeError('Source project unavailable')
+        deferred = list(result.get('deferred_deletes', []))
+        for row in [*files.values(), *session.get('retired', [])]:
+            if not row.get('db'):
+                continue
+            path = (self.root / row['db']).resolve()
+            if path.parent != self.root or path.suffix != '.sqlite':
+                raise ValueError('Unexpected database path')
+            try:
+                path.unlink(missing_ok=True)
+                result['removed_files'] += 1
+            except OSError:
+                with self.mutex:
+                    self.state['retired'].append(dict(key='', db=row['db'], detached=True,
+                                                      session_deleted=True))
+                deferred.append(str(path))
+        export = self.root/'exports'/session_id
+        try:
+            if export.exists():
+                import shutil
+                shutil.rmtree(export)
+                result['removed_files'] += 1
+        except OSError:
+            deferred.append(str(export))
+        with self.mutex:
+            for row in session.get('retired', []):
+                row['session_deleted'] = True
+            if deferred:
+                self.state.setdefault('delete_retries', []).extend(
+                    p for p in deferred if p not in self.state.get('delete_retries', []))
+                result['deferred_deletes'] = deferred
+            self.state.get('sessions', {}).pop(session_id, None)
+            self.persist()
+        return result
+
     def launch(self, role, args, check, preferred=None, bootstrap=None):
         port = choose_port(preferred)
         command = [sys.executable]
@@ -256,6 +553,13 @@ class Bridge:
         if role == 'engine':
             env.update(RUBIK_API_TOKEN=self.token, RUBIK_SECRET_KEY=self.state['secret'],
                        RUBIK_DATA_DIR=str(self.root/'data'), RUBIK_PORT=str(port))
+            for key, value in dict(DISABLE_STARTUP_WARM='1', KNOWLEDGE_CACHE_BUDGET_BYTES='134217728',
+                                   KNOWLEDGE_CACHE_IDLE_S='300', KNOWLEDGE_CACHE_CAPACITY='4',
+                                   QUERY_EMBED_TIMEOUT_S='15').items():
+                env.setdefault('RUBIK_' + key, value)
+            if self.strict_source_chat_model:
+                env.update(RUBIK_SHARED_MODE='1', RUBIK_STRICT_SOURCE_CHAT_MODEL='1',
+                           RUBIK_DISABLE_ASSIST_BACKFILL='1')
         started = time.perf_counter()
         proc = subprocess.Popen(command + [role, str(port), *args, str(self.root)], env=bypass(env), cwd=self.root,
                                 stdin=subprocess.PIPE if bootstrap else subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -266,6 +570,7 @@ class Bridge:
                 proc.wait()
                 raise InterruptedError
             self.children.append(proc)
+            self.role_children[role] = proc
         if bootstrap:
             # Send only local entries over an anonymous pipe. EOF without a
             # complete message must fail startup rather than run stale work.
@@ -313,10 +618,12 @@ class Bridge:
 
     def start(self):
         try:
-            self.chat = self.chat or tuple(os.environ['RUBIK_CHAT_'+k] for k in ('URL','KEY','MODEL'))
-            validate_url(self.chat[0])
-            self.relay = Relay(self.root)
-            chat = self.relay.entry(self.chat)
+            if not self.strict_source_chat_model:
+                self.chat = self.chat or tuple(os.environ['RUBIK_CHAT_'+k] for k in ('URL','KEY','MODEL'))
+                validate_url(self.chat[0])
+            self.relay = Relay(self.root, preferred=self.state['ports'].get('relay'),
+                               secret=self.state['secret'])
+            chat = None if self.strict_source_chat_model else self.relay.entry(self.chat)
             weights = weights_path().resolve()
             name = os.environ.get('RUBIK_EMBED_MODEL', 'bge-small-zh-v1.5')
             ports = self.state['ports']
@@ -325,21 +632,39 @@ class Bridge:
             while hp == ep:
                 hp = choose_port()
             with ThreadPoolExecutor(max_workers=2) as pool:
-                emb = pool.submit(self.launch, 'embed', [str(weights), name], '/models', ep)
+                from persisted import persisted_embedding
+                dimension = persisted_embedding(self.root, self.state['secret'], name,
+                                                self.relay.embed_endpoint(), self.relay.embed_token)
+                if not dimension or self.state.get('rebuild'):
+                    _, info, ports[name] = self.launch('embed', [str(weights), name], '/models', ep)
+                    self.relay.attach_embed(self.role_children['embed'], port=ports[name], name=name)
+                    dimension = None
+                def wake_embed():
+                    result = self.launch('embed', [str(weights), name], '/models', ports.get(name))
+                    self.relay.attach_embed(self.role_children.get('embed'), port=result[-1], name=name)
+                    return self.role_children.get('embed'), result[-1]
+                self.relay.set_embed_launcher(wake_embed, name=name)
                 def bootstrap():
-                    local, _, _ = emb.result()
-                    return dict(chat=chat, embedding=dict(model=name, base_url=local))
+                    # Keep the engine pointed at the authenticated relay.  The
+                    # worker remains a separate process and the relay owns its
+                    # wake/sleep lifecycle.
+                    return dict(chat=chat, embedding=dict(model=name,
+                        base_url=self.relay.embed_endpoint(name),
+                        api_key=self.relay.embed_token))
                 engine = pool.submit(self.launch, 'engine', ['--bind-services'], '/health', hp, bootstrap)
-                local, info, ports[name] = emb.result()
                 self.url, health, _ = engine.result()
                 self.engine_version=health['version']
+            self.relay.set_embed_busy_checker(self._embed_busy)
+            ports['relay'] = self.relay.port
             self.persist()
             self.headers = {'Authorization':'Bearer '+self.token}
-            self.configure_chat()
-            for row in list(self.state['files'].values()):
-                if row.get('converting'):
-                    self.schedule(Path(row['path']), row)
-            self.activate(name, local, info['data'][0]['dimensions'])
+            if not self.strict_source_chat_model:
+                self.configure_chat()
+                for row in list(self.state['files'].values()):
+                    if row.get('converting'):
+                        self.schedule(Path(row['path']), row)
+            if not dimension:
+                self.activate(name, self.relay.embed_endpoint(name), info['data'][0]['dimensions'])
             with self.mutex:
                 self.state.pop('rebuild', None)
                 self.persist()
@@ -355,19 +680,42 @@ class Bridge:
             self.close()
             print('background startup failed', type(exc).__name__, file=sys.stderr)
 
-    def configure_chat(self, settings=None):
+    def _embed_busy(self):
+        """Cheap relay callback preventing unload during engine work."""
+        if not getattr(self, 'url', None) or self.closing.is_set():
+            return True
+        try:
+            jobs = self.api('/jobs?limit=-1')
+            return any(j.get('kind') in ('source_build', 'embedding_rebuild') and
+                       j.get('status') in ('queued','running','pausing')
+                       for j in jobs)
+        except Exception:
+            return True
+
+    def ensure_chat_model(self, settings=None):
         url,key,model=settings or self.chat or tuple(os.environ['RUBIK_CHAT_'+k] for k in ('URL','KEY','MODEL'))
-        chat=self.relay.entry((url,key,model))
-        models=self.api('/chat-models')
-        if not models:
-            self.api('/chat-models',chat)
-        elif settings is not None:
-            for item in models:
-                self.api('/chat-models/'+item['id'],chat,'PATCH')
-        self.chat=(url,key,model)
-        if 'project' not in self.state:
+        if not all((url, key, model)):
+            raise ValueError('chat settings are required')
+        with self.model_lock:
+            settings = (url, key, model)
+            chat = self.relay.entry(settings)
+            route = chat['base_url']
+            if route not in self.chat_models:
+                self.chat_models[route] = self.api('/chat-models', chat)['id']
+                if len(self.chat_models) > 128:
+                    self.chat_models.pop(next(iter(self.chat_models)))
+            model_id = self.chat_models[route]
+            if not self.strict_source_chat_model:
+                self.chat = settings
+                self.chat_model_id = model_id
+            return model_id
+
+    def configure_chat(self, settings=None):
+        model_id = self.ensure_chat_model(settings)
+        if 'project' not in self.state and not self.state.get('sessions'):
             self.state['project'] = self.api('/projects', {'name':'Cowork'})['id']
             self.persist()
+        return model_id
 
     def track_rebuild(self, job_id):
         url = '/jobs/'+job_id
@@ -453,6 +801,7 @@ class Bridge:
             return [m for m in self.api('/embeddings') if m['model']==name]
 
         entries = models()
+        embed_key = getattr(self.relay, 'embed_token', None)
         jobs = self.unfinished()
         active = next((m for m in entries if m['is_active']), None)
         candidates = [m for m in entries if not m['is_active']]
@@ -475,7 +824,10 @@ class Bridge:
         if not pending:
             if active and active['base_url']!=local:
                 try:
-                    self.api('/embeddings/'+active['id'], dict(base_url=local, verify_endpoint=True), 'PATCH')
+                        patch = dict(base_url=local, verify_endpoint=True)
+                        if embed_key:
+                            patch['api_key'] = embed_key
+                        self.api('/embeddings/'+active['id'], patch, 'PATCH')
                 except httpx.HTTPStatusError as exc:
                     if (exc.response.status_code!=400 or
                             exc.response.json().get('error',{}).get('code')!='validation_error'):
@@ -489,10 +841,13 @@ class Bridge:
                 if candidates:
                     target = candidates[0]
                     if target['base_url']!=local:
-                        self.api('/embeddings/'+target['id'], dict(base_url=local), 'PATCH')
+                        patch = dict(base_url=local)
+                        if embed_key:
+                            patch['api_key'] = embed_key
+                        self.api('/embeddings/'+target['id'], patch, 'PATCH')
                 else:
                     target = self.api('/embeddings',dict(name=name,model=name,base_url=local,
-                                                         api_key='local',dimension=dimension))
+                                                         api_key=embed_key or 'local',dimension=dimension))
                 result = self.api('/embeddings/'+target['id']+'/activate',dict(rebuild=rebuild))
                 if result.get('job_id') and self.track_rebuild(result['job_id']) is False:
                     self.cancel_incompatible(self.unfinished())
@@ -521,6 +876,7 @@ class Bridge:
                     child.terminate()
                 child.wait()
             self.children.clear()
+            self.role_children.clear()
             if self.relay:
                 self.relay.close()
                 self.relay = None
@@ -571,6 +927,7 @@ class Bridge:
         self.started.wait()
         if self.failed:
             return self.failed
+        self._ensure_project()
         try:
             file = Path(path).resolve(strict=True)
         except (OSError,ValueError):
@@ -587,6 +944,7 @@ class Bridge:
                 self.state['retired'].append(dict(db=old['db'], engine_id=old.get('engine_id'), key=key))
             row = dict(source=old.get('source'), name=file.name, path=str(file),
                        db=uuid4().hex+'.sqlite', progress_pct=0,
+                       chat_model_id=self.active_chat_model_id(),
                        ready=False, starter_done=False, suggested_questions=[],
                        converting=True, retries=0, starter_retries=0)
             files.pop(key, None)
@@ -596,7 +954,9 @@ class Bridge:
         return RECEIVED
 
     def schedule(self, file, row):
-        thread = threading.Thread(target=self.import_file, args=(file, row), daemon=True)
+        context = contextvars.copy_context()
+        thread = threading.Thread(target=context.run,
+                                  args=(self.import_file, file, row), daemon=True)
         with self.mutex:
             self.importing.add(thread)
         thread.start()
@@ -622,13 +982,18 @@ class Bridge:
             self.available.wait()
             if self.failed or self.closing.is_set():
                 return
+            chat_model_id = row.get('chat_model_id') or self.active_chat_model_id()
+            if self.strict_source_chat_model and not chat_model_id:
+                raise RuntimeError('source chat model is not rebound')
             # SQLite paths are immutable. Keep a logical ID across physical versions.
             job = self.submit_build('/sources', dict(project_id=self.state['project'],
                 kind='sqlite',name=file.name,connection={'path':str(sqlite)},
-                options={'allowlist':[],'profile_columns':True}))
+                options={'allowlist':[],'profile_columns':True,
+                         'chat_model_id':chat_model_id}))
             sid = job['source']['id']
             with self.mutex:
                 row.update(source=row.get('source') or sid, engine_id=sid, job=job['job_id'], total=len(tables),
+                           chat_model_id=chat_model_id,
                            converting=False, progress_pct=max(row['progress_pct'],30),
                            import_seconds=seconds)
                 self.persist()
@@ -656,6 +1021,26 @@ class Bridge:
         raise InterruptedError
 
     def collect_old(self, *, detached_only=False):
+        # Retry locked knowledge/SQLite artifacts recorded by a session purge.
+        with self.mutex:
+            retry_paths = list(self.state.get('delete_retries', []))
+        for raw in retry_paths:
+            path = (self.root / raw).resolve()
+            if self.root.resolve() not in path.parents:
+                continue
+            try:
+                if path.is_dir():
+                    import shutil
+                    shutil.rmtree(path)
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                continue
+            with self.mutex:
+                retries = self.state.setdefault('delete_retries', [])
+                if raw in retries:
+                    retries.remove(raw)
+                self.persist()
         with self.mutex:
             pending=list(self.state['retired'])
         for old in pending:
@@ -670,7 +1055,8 @@ class Bridge:
                 continue
             with self.mutex:
                 current=self.state['files'].get(old['key'],{})
-                if not current.get('ready') or self.pins.get(sid) or old['db']==current.get('db'):
+                if (not old.get('session_deleted') and
+                        (not current.get('ready') or self.pins.get(sid) or old['db']==current.get('db'))):
                     continue
             try:
                 if sid and not old.get('detached'):
@@ -695,6 +1081,9 @@ class Bridge:
                 if db.parent==self.root and db.suffix=='.sqlite':
                     db.unlink(missing_ok=True)
                 with self.mutex:
+                    active = self.state._active.get()
+                    if active is not None and sid:
+                        active.setdefault('past_sources', []).append(sid)
                     self.state['retired'].remove(old)
                     self.persist()
             except (OSError,httpx.HTTPError) as exc:
@@ -716,18 +1105,28 @@ class Bridge:
         while not self.closing.wait(.75):
             self.collect_old()
             with self.mutex:
-                rows = list(self.state['files'].values())
-            for row in rows:
-                if row.get('converting') or row.get('error'):
-                    continue
-                try:
-                    if not row.get('ready'):
-                        self.refresh(row)
-                    elif not row.get('starter_done'):
-                        with self.chat_gate:
-                            self.generation(row)
-                except (httpx.HTTPError,ValueError,KeyError) as exc:
-                    print('monitor deferred',type(exc).__name__,file=sys.stderr)
+                sessions = [] if self.strict_source_chat_model else [(None, list(self.state['files'].values()))]
+                sessions.extend((sid, list(item.get('files', {}).values()))
+                                for sid, item in self.state.get('sessions', {}).items() if sid in self.rebound)
+            for session_id, rows in sessions:
+                with self.mutex:
+                    if session_id and session_id not in self.rebound:
+                        continue
+                    scope = self.session_scope(session_id) if session_id else nullcontext()
+                with scope:
+                    if session_id:
+                        self.collect_old()
+                    for row in rows:
+                        if row.get('converting') or row.get('error'):
+                            continue
+                        try:
+                            if not row.get('ready'):
+                                self.refresh(row)
+                            elif not row.get('starter_done'):
+                                with self.chat_gate:
+                                    self.generation(row)
+                        except (httpx.HTTPError,ValueError,KeyError) as exc:
+                            print('monitor deferred',type(exc).__name__,file=sys.stderr)
 
     def generation(self, row):
         sid = row.get('engine_id') or row['source']
@@ -863,8 +1262,15 @@ class Bridge:
         if call:
             call.update(self)
         sid=row.get('engine_id') or row['source']
-        body = (dict(resume_run_id=run_id, answer={'text':question}) if run_id else
-                dict(question=question, source_ids=[sid], project_id=self.state['project']))
+        chat_model_id = row.get('chat_model_id')
+        if not chat_model_id and not self.strict_source_chat_model:
+            chat_model_id = self.chat_model_id
+        if self.strict_source_chat_model and not chat_model_id:
+            raise RuntimeError('source chat model is not rebound')
+        body = (dict(resume_run_id=run_id, answer={'text':question},
+                     chat_model_id=chat_model_id) if run_id else
+                dict(question=question, source_ids=[sid], project_id=self.state['project'],
+                     chat_model_id=chat_model_id))
         try:
             rid = self.api('/runs',body)['run_id']
         except httpx.HTTPStatusError as exc:
@@ -898,21 +1304,34 @@ class Bridge:
                 call.update(self,export=url)
             self.wait(url, ('success',))
             fallback=self.root/'exports'
+            if self.strict_source_chat_model:
+                fallback /= self.state._active.get()['session_id']
             if export_dir:
                 export_dir = checked_path('RUBIK_EXPORT_DIR', export_dir)
             for folder in ([export_dir,fallback] if export_dir else [fallback]):
-                path=folder/(rid+'-'+uuid4().hex+'.csv')
                 created=False
                 try:
                     folder.mkdir(parents=True,exist_ok=True)
-                    with path.open('xb') as out:
-                        created=True
-                        with self.http.stream('GET', self.url+url+'/download', headers=self.headers) as r:
-                            r.raise_for_status()
-                            for chunk in r.iter_bytes():
-                                out.write(chunk)
-                    output['csv']=str(path)
-                    break
+                    # The nonce makes simultaneous same-second exports safe.
+                    # Retry a rare filesystem collision with a new nonce.
+                    for _ in range(8):
+                        path = folder / export_filename(row.get('name', '数据'))
+                        try:
+                            with path.open('xb') as out:
+                                created=True
+                                with self.http.stream('GET', self.url+url+'/download', headers=self.headers) as r:
+                                    r.raise_for_status()
+                                    for chunk in r.iter_bytes():
+                                        out.write(chunk)
+                            output['csv']=str(path)
+                            break
+                        except FileExistsError:
+                            created=False
+                            continue
+                    else:
+                        raise FileExistsError('export filename collision')
+                    if output.get('csv'):
+                        break
                 except (OSError,ValueError):
                     if created:
                         path.unlink(missing_ok=True)
@@ -928,7 +1347,23 @@ class Bridge:
         with self.chat_gate:
             if self.background(switch=True):
                 return False
-            self.configure_chat(settings)
+            model_id = self.configure_chat(settings)
+            if model_id:
+                with self.mutex:
+                    rows = list(self.state['files'].values())
+                for row in rows:
+                    sid = row.get('engine_id') or row.get('source')
+                    if not sid:
+                        continue
+                    try:
+                        self.api('/sources/'+sid+'/options',
+                                 {'chat_model_id':model_id}, 'PATCH')
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code != 404:
+                            raise
+                    with self.mutex:
+                        row['chat_model_id'] = model_id
+                self.persist()
             return True
 
     def background(self,switch=False):
@@ -938,15 +1373,21 @@ class Bridge:
         if not self.available.is_set():
             return True
         with self.mutex:
+            all_rows = list(self.state['files'].values())
+            for item in self.state.get('sessions', {}).values():
+                all_rows.extend(item.get('files', {}).values())
             if self.importing or any(not row.get('error') and
                     (not row['ready'] or (not row['starter_done'] and not
                      (switch and row.get('starter') in ('failed','none') and row.get('retry_at')
                       and not row.get('awaiting_refresh'))))
-                    for row in self.state['files'].values()):
+                    for row in all_rows):
                 return True
             runs=list(self.pending.items())
             sources=[r['engine_id'] for r in self.state['retired']
                      if r.get('engine_id') and not r.get('detached')]
+            for item in self.state.get('sessions', {}).values():
+                sources.extend(r['engine_id'] for r in item.get('retired', [])
+                               if r.get('engine_id') and not r.get('detached'))
         pending=False
         for rid,deadline in runs:
             if deadline is None or time.monotonic()<deadline:
