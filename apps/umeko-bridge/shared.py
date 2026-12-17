@@ -716,7 +716,10 @@ async def daemon(host_managed=False):
                     try:
                         result=await asyncio.to_thread(service.purge_session,suffix)
                         response=JSONResponse(result,200)
-                    except Exception:
+                    except Exception as exc:
+                        print('session purge failed', type(exc).__name__,
+                              getattr(getattr(exc, 'response', None), 'status_code', None),
+                              file=sys.stderr, flush=True)
                         response=JSONResponse({},500)
         elif request.url.path.startswith('/cancel/') and request.method=='POST':
             ident=request.url.path.split('/')[-1]

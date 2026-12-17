@@ -92,6 +92,7 @@ class AssistService:
         self._worker = None
         self._queue = asyncio.Queue()
         self._pending = {}
+        self._generation_task = None
         self._refreshing = None
         self._cancelled_sources: set[str] = set()
         self._locks = {}
@@ -148,9 +149,10 @@ class AssistService:
         self._cancelled_sources.add(source_id)
         removed = self._pending.pop(source_id, None) is not None
         if self._refreshing and self._refreshing[0] == source_id:
-            limiter = self._limiter
-            if limiter is not None:
-                limiter.close()
+            # Closing the SQL limiter alone leaves model requests in flight.
+            # Cancel only the current generation. The queue worker stays alive.
+            if self._generation_task is not None:
+                self._generation_task.cancel()
             removed = True
         return removed
 
@@ -263,7 +265,19 @@ class AssistService:
                         raise
                     observation = request.get("observation")
                     with observation() if observation else nullcontext():
-                        await self._auto_generate(source_id, request.get("changed_tables"), limiter=limiter)
+                        if source_id in self._cancelled_sources:
+                            continue
+                        self._generation_task = asyncio.create_task(
+                            self._auto_generate(source_id, request.get("changed_tables"), limiter=limiter)
+                        )
+                        try:
+                            await self._generation_task
+                        except asyncio.CancelledError:
+                            if asyncio.current_task().cancelling() or source_id not in self._cancelled_sources:
+                                raise
+                            continue
+                        finally:
+                            self._generation_task = None
                         if (await save_in_pool(lambda: self.catalog.get_source(source_id).get("active_version"))) == version:
                             current = (await save_in_pool(lambda: self.source_assist(source_id)))
                             failed = bool((current["starter"].get("auto") or {}).get("error"))

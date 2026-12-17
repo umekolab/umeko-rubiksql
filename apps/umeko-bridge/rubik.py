@@ -1250,6 +1250,15 @@ class Bridge:
                 return dict(status=CLARIFY_ERROR)
             self.pins[sid]=self.pins.get(sid,0)+1
         try:
+            # Some exact SQL questions finish without a vector lookup. A new
+            # query still starts the embedding worker for this active session.
+            relay = self.relay
+            if relay is not None:
+                proc = relay.embed_proc
+                if proc is None or proc.poll() is not None:
+                    self.http.get(relay.embed_endpoint()+'/models',
+                                  headers={'Authorization':'Bearer '+relay.embed_token},
+                                  timeout=15).raise_for_status()
             return self.run_question(question,row,run_id,export_dir,call)
         except Exception as exc:
             print('run failed',type(exc).__name__,file=sys.stderr)
