@@ -23,7 +23,20 @@ a = Analysis([str(root / "rubik.py")], pathex=[str(src), str(root)],
              runtime_hooks=[str(root / "win_platform.py")],
              hiddenimports=sorted(set(hidden + ["shared","psutil","contract","relay","socksio","cryptography.fernet","ingest","embed","mcp.client.streamable_http",
                 "mcp.server.streamable_http","uvicorn.lifespan.on","uvicorn.protocols.http.h11_impl"])), datas=datas, binaries=binaries)
-a.datas = [item for item in a.datas if not item[0].lower().endswith(".ipynb")]
+# Package hooks can collect distribution metadata even for excluded imports.
+excluded_distributions = {name.lower() for name in a.excludes} | {
+    "pillow", "python_docx", "pdfminer_six", "puresasl", "_tcl_data", "_tk_data"
+}
+
+
+def keep_data(item):
+    name = Path(item[0]).parts[0].lower()
+    if name.endswith((".dist-info", ".egg-info")):
+        name = name.split("-", 1)[0]
+    return name not in excluded_distributions and not item[0].lower().endswith(".ipynb")
+
+
+a.datas = [item for item in a.datas if keep_data(item)]
 hooks = [Path(source).stem for _, source, _ in a.scripts]
 if not all(hooks.index("win_platform") < i for i, hook in enumerate(hooks) if hook.startswith("pyi_rth_")):
     raise ValueError("Numerical thread defaults must run before built-in hooks")
