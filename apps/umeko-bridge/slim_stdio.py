@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -76,245 +77,237 @@ def _json_error(request_id, code, message):
     }
 
 
+class Call:
+    def __init__(self, message):
+        self.message = message
+        self.id = message.get("id")
+        self.call_id = secrets.token_urlsafe(24)
+        self.cancelled = threading.Event()
+        self.info = self.sock = None
+        self.progress_token = ((message.get("params") or {}).get("_meta") or {}).get("progressToken")
+
+
 class Adapter:
     def __init__(self, root):
         self.root = root
-        self.output_lock = threading.Lock()
-        self.cancel_lock = threading.Lock()
-        self.cancelled = set()
+        self.lock = threading.RLock()
+        self.discovery = threading.Lock()
+        self.ready = None
         self.active = {}
-        self.workers = set()
-        self.worker_lock = threading.Lock()
         self.stopped = threading.Event()
 
-    def write(self, value):
-        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-        with self.output_lock:
-            sys.stdout.write(raw + "\n")
-            sys.stdout.flush()
+    def is_cancelled(self, call):
+        return self.stopped.is_set() or call.cancelled.is_set()
 
-    def progress(self, request_id, started):
-        elapsed = int(time.monotonic() - started)
-        self.write(
-            {
-                "jsonrpc": "2.0",
-                "method": "notifications/progress",
-                "params": {
-                    "progressToken": request_id,
-                    "progress": elapsed,
-                    "total": 60,
-                    "message": BUSY,
-                },
-            }
-        )
+    def write(self, value, call=None):
+        with self.lock:
+            if self.stopped.is_set() or (call and self.is_cancelled(call)):
+                return
+            if value.get("method") == "notifications/progress":
+                if not call or call.id is None or call.progress_token is None:
+                    return
+                value["params"]["progressToken"] = call.progress_token
+            try:
+                print(json.dumps(value, ensure_ascii=False, separators=(",", ":")), flush=True)
+            except BrokenPipeError:
+                self.stopped.set()
 
-    def is_cancelled(self, request_id):
-        with self.cancel_lock:
-            return request_id in self.cancelled
+    def error(self, call, code, message):
+        if call.id is not None:
+            self.write(_json_error(call.id, code, message), call)
 
-    def mark_cancelled(self, request_id):
-        with self.cancel_lock:
-            self.cancelled.add(request_id)
-
-    def clear_cancelled(self, request_id):
-        with self.cancel_lock:
-            self.cancelled.discard(request_id)
-
-    def poll_service(self, request_id):
+    def poll_service(self, call):
         started = time.monotonic()
-        unauthorized = None
-        last_notice = 0.0
-        while time.monotonic() - started < POLL_SECONDS:
+        last_notice = unauthorized = None
+        while not self.is_cancelled(call):
+            now = time.monotonic()
+            if now - started >= POLL_SECONDS:
+                return None, "daemon did not become ready"
             info = _descriptor(self.root)
             if info:
+                conn = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=.25)
                 try:
-                    conn = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=0.35)
-                    headers = _headers(info, "health-" + secrets.token_hex(4))
-                    conn.request("GET", "/health", headers=headers)
+                    conn.connect()
+                    conn.sock.settimeout(2.0)
+                    conn.request("GET", "/health?live=1", headers={
+                        "Authorization": "Bearer " + os.environ["RUBIK_SESSION_TOKEN"]})
                     response = conn.getresponse()
-                    raw_health = response.read()
-                    conn.close()
+                    body = response.read()
                     if response.status == 401:
                         unauthorized = unauthorized or time.monotonic()
                         if time.monotonic() - unauthorized >= UNAUTHORIZED_GRACE:
                             return None, "session token rejected"
-                    elif 200 <= response.status < 300:
-                        try:
-                            health = json.loads(raw_health.decode("utf-8"))
-                        except (UnicodeError, ValueError):
-                            health = None
-                        if (isinstance(health, dict)
-                                and health.get("pid") == info["pid"]
-                                and health.get("started") == info["started"]):
-                            return info, None
-                    else:
-                        unauthorized = None
-                except (OSError, http.client.HTTPException):
-                    unauthorized = None
-            now = time.monotonic()
-            if now - last_notice >= 0.5:
-                self.progress(request_id, started)
+                    elif response.status == 200:
+                        health = json.loads(body)
+                        if (health.get("pid") == info["pid"] and health.get("started") == info["started"]
+                                and not health.get("exiting")):
+                            return {k: info[k] for k in ("port", "pid", "started")}, None
+                except (OSError, http.client.HTTPException, ValueError):
+                    pass
+                finally:
+                    conn.close()
+            if call.id is not None and call.progress_token is not None and (
+                    last_notice is None or now - last_notice >= .5):
+                self.write(dict(jsonrpc="2.0", method="notifications/progress",
+                                params=dict(progress=int(now-started), total=60, message=BUSY)), call)
                 last_notice = now
-            if self.is_cancelled(request_id):
-                return None, "cancelled"
-            time.sleep(0.1)
-        return None, "daemon did not become ready"
+            call.cancelled.wait(.1)
+        return None, "cancelled"
+
+    def discover(self, call):
+        with self.discovery:
+            if self.ready is None and not self.is_cancelled(call):
+                self.ready, reason = self.poll_service(call)
+                if self.ready is None:
+                    self.error(call, -32001, reason)
+            return self.ready
+
+    def invalidate(self, info):
+        with self.discovery:
+            if self.ready is info:
+                self.ready = None
 
     def cancel_remote(self, info, call_id):
-        if not info:
-            return
+        conn = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=.45)
         try:
-            conn = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=1.0)
-            body = b"{}"
-            conn.request(
-                "POST",
-                "/cancel/" + call_id,
-                body=body,
-                headers={
-                    **_headers(info, call_id),
-                    "Content-Length": str(len(body)),
-                },
-            )
-            response = conn.getresponse()
-            response.read()
-            conn.close()
+            conn.request("POST", "/cancel/" + call_id, body=b"{}", headers=_headers(info, call_id))
+            conn.getresponse().read()
         except (OSError, http.client.HTTPException):
             pass
-
-    def request(self, message):
-        request_id = message.get("id")
-        call_id = secrets.token_urlsafe(24)
-        self.clear_cancelled(request_id)
-        info, reason = self.poll_service(request_id)
-        if not info:
-            if reason == "cancelled":
-                return
-            if request_id is not None:
-                self.write(_json_error(request_id, -32001, reason or "daemon unavailable"))
-            return
-        export_dir = os.environ.get("RUBIK_EXPORT_DIR", "") if message.get("method") == "tools/call" else ""
-        headers = _headers(info, call_id, export_dir=export_dir)
-        body = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        conn = None
-        self.active[request_id] = (info, call_id)
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=None)
-            conn.request(
-                "POST",
-                "/mcp",
-                body=body,
-                headers={**headers, "Content-Length": str(len(body))},
-            )
-            response = conn.getresponse()
-            if response.status == 401:
-                if request_id is not None:
-                    self.write(_json_error(request_id, -32001, "session token rejected"))
-                return
-            if response.status >= 400:
-                if request_id is not None:
-                    self.write(_json_error(request_id, -32603, "daemon returned HTTP %d" % response.status))
-                return
-            content_type = response.getheader("Content-Type", "").lower()
-            if "text/event-stream" in content_type:
-                self._read_sse(response, request_id)
-            else:
-                data = self._read_body(response)
-                if request_id is not None and data:
-                    try:
-                        self.write(json.loads(data.decode("utf-8")))
-                    except (UnicodeError, ValueError):
-                        self.write(_json_error(request_id, -32700, "invalid JSON response"))
-        except (OSError, http.client.HTTPException):
-            if request_id is not None and not self.is_cancelled(request_id):
-                self.write(_json_error(request_id, -32002, "daemon connection failed"))
         finally:
-            self.active.pop(request_id, None)
-            if conn is not None:
+            conn.close()
+
+    def cancel(self, call):
+        with self.lock:
+            if call.cancelled.is_set():
+                return None
+            call.cancelled.set()
+            info, sock = call.info, call.sock
+        if sock:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+        if info:
+            worker = threading.Thread(target=self.cancel_remote, args=(info, call.call_id), daemon=True)
+            worker.start()
+            return worker
+
+    def request(self, call):
+        try:
+            for attempt in range(2):
+                info = self.discover(call)
+                if not info or self.is_cancelled(call):
+                    return
+                conn = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=.25)
+                sent = False
                 try:
+                    conn.connect()
+                    conn.sock.settimeout(None)
+                    with self.lock:
+                        if self.is_cancelled(call):
+                            return
+                        call.sock = conn.sock
+                        call.info = info
+                    folder = os.getenv("RUBIK_EXPORT_DIR", "") if call.message.get("method") == "tools/call" else ""
+                    headers = _headers(info, call.call_id, export_dir=folder)
+                    if self.is_cancelled(call):
+                        return
+                    # After transmission starts, a lost response must never replay a tool.
+                    sent = True
+                    conn.request("POST", "/mcp", body=json.dumps(call.message).encode(), headers=headers)
+                    response = conn.getresponse()
+                    if response.status in (401, 404):
+                        self.invalidate(info)
+                        if not attempt:
+                            continue
+                    if response.status >= 400:
+                        self.error(call, -32603, "daemon returned HTTP %d" % response.status)
+                    elif "text/event-stream" in response.getheader("Content-Type", "").lower():
+                        self._read_sse(response, call)
+                    else:
+                        data = self._read_body(response, call)
+                        if call.id is not None and data:
+                            self.write(json.loads(data), call)
+                    return
+                except (OSError, http.client.HTTPException):
+                    if self.is_cancelled(call):
+                        return
+                    self.invalidate(info)
+                    if sent or attempt:
+                        self.error(call, -32002, "daemon connection failed")
+                        return
+                except ValueError:
+                    self.error(call, -32700, "invalid JSON response")
+                    return
+                finally:
                     conn.close()
-                except OSError:
-                    pass
-            self.clear_cancelled(request_id)
+        finally:
+            with self.lock:
+                if self.active.get(call.id) is call:
+                    self.active.pop(call.id)
+                self.active.pop(call, None)
 
-    @staticmethod
-    def _read_body(response):
+    def _read_body(self, response, call):
         chunks = []
-        while True:
-            try:
-                chunk = response.read(65536)
-                if chunk:
-                    chunks.append(chunk)
-                if not chunk:
-                    return b"".join(chunks)
-            except TimeoutError:
-                continue
+        while not self.is_cancelled(call):
+            chunk = response.read(65536)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
 
-    def _read_sse(self, response, request_id):
-        data_lines = []
-        while True:
-            if self.is_cancelled(request_id):
+    def _read_sse(self, response, call):
+        data = []
+        while not self.is_cancelled(call):
+            line = response.readline()
+            if self.is_cancelled(call):
                 return
-            try:
-                line = response.readline()
-            except TimeoutError:
-                continue
             if not line:
-                if request_id is not None:
-                    self.write(_json_error(request_id, -32002, "SSE stream ended"))
+                self.error(call, -32002, "SSE stream ended")
                 return
             line = line.rstrip(b"\r\n")
             if line.startswith(b"data:"):
-                data_lines.append(line[5:].lstrip())
-            elif not line:
-                if not data_lines:
-                    continue
-                payload = b"\n".join(data_lines)
-                data_lines.clear()
-                try:
-                    value = json.loads(payload.decode("utf-8"))
-                except (UnicodeError, ValueError):
-                    if request_id is not None:
-                        self.write(_json_error(request_id, -32700, "invalid SSE JSON"))
-                    return
-                self.write(value)
-                if isinstance(value, dict) and ("result" in value or "error" in value):
+                data.append(line[5:].lstrip())
+            elif not line and data:
+                value = json.loads(b"\n".join(data))
+                data.clear()
+                self.write(value, call)
+                if "result" in value or "error" in value:
                     return
 
     def handle(self, message):
         if not isinstance(message, dict):
             return
         if message.get("method") == "notifications/cancelled":
-            params = message.get("params") or {}
-            request_id = params.get("requestId", params.get("request_id"))
-            self.mark_cancelled(request_id)
-            active = self.active.get(request_id)
-            if active:
-                threading.Thread(target=self.cancel_remote, args=active, daemon=True).start()
+            with self.lock:
+                call = self.active.get((message.get("params") or {}).get("requestId"))
+                if call:
+                    self.cancel(call)
             return
-        worker = threading.Thread(target=self.request, args=(message,), daemon=True)
-        with self.worker_lock:
-            self.workers = {w for w in self.workers if w.is_alive()}
-            self.workers.add(worker)
-        worker.start()
+        call = Call(message)
+        with self.lock:
+            self.active[call.id if call.id is not None else call] = call
+        threading.Thread(target=self.request, args=(call,), daemon=True).start()
 
     def run(self):
-        for line in sys.stdin:
-            if self.stopped.is_set():
-                break
-            try:
-                message = json.loads(line)
-            except (UnicodeError, ValueError):
-                self.write(_json_error(None, -32700, "invalid JSON"))
-                continue
-            self.handle(message)
-        self.stopped.set()
-        while True:
-            with self.worker_lock:
-                workers = [worker for worker in self.workers if worker.is_alive()]
-            if not workers:
-                return
+        try:
+            for line in sys.stdin:
+                if self.stopped.is_set():
+                    break
+                try:
+                    self.handle(json.loads(line))
+                except (UnicodeError, ValueError):
+                    self.write(_json_error(None, -32700, "invalid JSON"))
+        finally:
+            self.stopped.set()
+            with self.lock:
+                calls = list(self.active.values())
+            deadline = time.monotonic() + 1.0
+            workers = [self.cancel(call) for call in calls]
             for worker in workers:
-                worker.join(0.1)
+                if worker:
+                    worker.join(max(0, deadline-time.monotonic()))
 
 
 def main():

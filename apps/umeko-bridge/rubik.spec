@@ -17,7 +17,7 @@ if version.is_file():
     datas.append((str(version), "rubik_engine"))
 a = Analysis([str(root / "rubik.py")], pathex=[str(src), str(root)],
              excludes=["psycopg2", "psycopg2_binary", "oracledb", "clickhouse_connect",
-                       "trino", "pyhive", "thrift", "thrift_sasl", "pure_sasl", "kazoo",
+                       "trino", "pyhive", "TCLIService", "thrift", "thrift_sasl", "pure_sasl", "kazoo",
                        "pymysql", "tkinter", "_tkinter", "PIL", "pypdfium2", "pypdfium2_raw",
                        "pdfplumber", "pdfminer", "docx", "lxml"],
              runtime_hooks=[str(root / "win_platform.py")],

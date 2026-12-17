@@ -661,6 +661,10 @@ async def daemon(host_managed=False):
             response=JSONResponse({},401)
         elif request.url.path=='/health' and request.method=='GET':
             exiting=service.dead() or service.retiring or server.should_exit
+            if request.query_params.get('live') == '1':
+                response=JSONResponse(dict(pid=info['pid'], started=info['started'],
+                                           exiting=exiting, shared=host_managed))
+                return await response(scope, receive, send)
             bridge=service.bridge
             engine_health={}
             if bridge and getattr(bridge,'url',None):
@@ -675,7 +679,7 @@ async def daemon(host_managed=False):
                 embed_running=bool(getattr(getattr(bridge,'relay',None),'embed_proc',None)
                                    and getattr(bridge.relay.embed_proc,'poll',lambda: 1)() is None),
                 open_workspaces=int(engine_health.get('open_workspaces',0) or 0),
-                versions=versions(root,service.bridge)))
+                versions=await asyncio.to_thread(versions,root,service.bridge)))
         elif request.url.path=='/retire' and request.method=='POST':
             if host_managed and not admin:
                 response=JSONResponse({},403)

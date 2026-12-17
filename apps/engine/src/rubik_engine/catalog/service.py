@@ -11,7 +11,7 @@ import shutil
 import threading
 import time
 from dataclasses import asdict
-from functools import wraps
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -48,21 +48,6 @@ from .knowledge_state import QUERYABLE_STATES, KnowledgeState
 from .uploads import UploadStore
 
 log = logging.getLogger(__name__)
-
-
-def _leased_workspace_read(method):
-    """Release the active-version cache lease after a catalog read completes."""
-    @wraps(method)
-    def wrapped(self, source_id, version=None, *args, **kwargs):
-        try:
-            return method(self, source_id, version, *args, **kwargs)
-        finally:
-            try:
-                src = self.get_source(source_id)
-                self.workspaces.release(source_id, version or src.get("active_version"))
-            except Exception:
-                pass
-    return wrapped
 
 
 _NETWORK_ERROR = error_pattern("network")
@@ -983,6 +968,7 @@ class CatalogService:
         from ..sources.kinds import names_case_sensitive
         return {"version": version, "tables": tables, "case_sensitive_names": names_case_sensitive(src["kind"], meta)}
 
+    @contextmanager
     def _source_tables_workspace(self, source_id: str, version: int | None):
         """活动版或明确指定的保留就绪版的表与字段；只读，不切换活动版本。"""
         if version is not None and (isinstance(version, bool) or not isinstance(version, int) or version < 1):
@@ -1004,18 +990,31 @@ class CatalogService:
         if not version:
             raise Unprocessable("数据源尚未就绪", code="source_not_ready")
         ws, meta = self.workspaces.open(source_id, version, expected_dimension=None, lease=True)
-        from ..sources.identifier_case import configured_view
-        spec = self.source_spec(source_id)
-        meta = self.source_instance_meta(source_id, spec, meta)
-        ws, meta = configured_view(ws, meta, spec)
-        return src, version, ws, meta
+        try:
+            from ..sources.identifier_case import configured_view
+            spec = self.source_spec(source_id)
+            meta = self.source_instance_meta(source_id, spec, meta)
+            ws, meta = configured_view(ws, meta, spec)
+            yield src, version, ws, meta
+        finally:
+            self.workspaces.release(source_id, version)
 
-    @_leased_workspace_read
     def source_tables(self, source_id: str, version: int | None = None, *, defer_fallback_descriptions: bool = False,
                       table: str | None = None, offset: int = 0, limit: int | None = None,
                       search: str = "", include_columns: bool = True,
                       column_offset: int = 0, column_limit: int | None = None) -> dict:
-        src, version, ws, meta = self._source_tables_workspace(source_id, version)
+        with self._source_tables_workspace(source_id, version) as (src, actual_version, ws, meta):
+            return self._source_tables_impl(source_id, src, actual_version, ws, meta,
+                                            defer_fallback_descriptions=defer_fallback_descriptions,
+                                            table=table, offset=offset, limit=limit, search=search,
+                                            include_columns=include_columns, column_offset=column_offset,
+                                            column_limit=column_limit)
+
+    def _source_tables_impl(self, source_id: str, src: dict[str, Any], version: int, ws: Any, meta: Any, *,
+                            defer_fallback_descriptions: bool = False, table: str | None = None,
+                            offset: int = 0, limit: int | None = None, search: str = "",
+                            include_columns: bool = True, column_offset: int = 0,
+                            column_limit: int | None = None) -> dict:
         from rubiksql_hb.identifiers import RelationIdentifier
         from ..hb.projected_rows import source_rows
         paged = limit is not None or not include_columns
@@ -1107,12 +1106,12 @@ class CatalogService:
         """Read one complete stored description from the exact retained version."""
         if not table or not column:
             raise ValidationError("必须指定准确的表和字段")
-        _, _, ws, meta = self._source_tables_workspace(source_id, version)
-        from ..hb.projected_rows import source_rows
-        rows = source_rows(ws, ws.entities.Column, source_id, ["desc"], equal={"table_name": table, "name": column})
-        if len(rows) != 1:
-            raise NotFound("指定版本中没有这个字段", code="description_target_missing")
-        return {"version": meta.version, "description": rows[0].get("desc") or ""}
+        with self._source_tables_workspace(source_id, version) as (_, _, ws, meta):
+            from ..hb.projected_rows import source_rows
+            rows = source_rows(ws, ws.entities.Column, source_id, ["desc"], equal={"table_name": table, "name": column})
+            if len(rows) != 1:
+                raise NotFound("指定版本中没有这个字段", code="description_target_missing")
+            return {"version": meta.version, "description": rows[0].get("desc") or ""}
 
     # ---------- 版本 ----------
     def next_version(self, source_id: str) -> int:

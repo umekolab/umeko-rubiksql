@@ -34,7 +34,7 @@ Umeko 启动进程时传入以下环境变量。
 ```powershell
 python -m pip install --no-deps --ignore-installed --report tools.json -r requirements-build.txt
 python -m pip install --no-deps --no-build-isolation --report runtime.json -r requirements-windows.txt
-python packaging/bundle.py 0.1.0
+python packaging/bundle.py 0.2.0
 ```
 
 输出在 `release/`。发布时用 GitHub Actions 的 Package Windows 工作流指定新版本。引擎发布页包含 `manifest.json`，模型使用独立标签 `weights-bge-base-zh-v1.5-r1`。

@@ -27,6 +27,7 @@ import random
 import re
 import contextvars
 from contextlib import contextmanager, nullcontext
+from collections import defaultdict
 from datetime import datetime
 from cryptography.fernet import Fernet
 from relay import Relay, bypass, validate_url
@@ -351,6 +352,8 @@ class Bridge:
         self.chat_gate=threading.RLock()
         self.rebound = {}
         self.model_lock = threading.RLock()
+        self.session_locks = defaultdict(threading.RLock)
+        self.deleting_sessions = set()
         self.chat_model_id=None
         self.chat_models={}
         self._chat_model_active = contextvars.ContextVar('rubik_chat_model_id', default=None)
@@ -398,6 +401,8 @@ class Bridge:
             session = self.state.get('sessions', {}).get(session_id)
             if session is None:
                 raise ValueError('unknown session')
+            if session_id in self.deleting_sessions or session.get('deleting'):
+                raise RuntimeError('session is being deleted')
             session.setdefault('files', {})
             session.setdefault('runs', {})
             session.setdefault('run_sources', {})
@@ -459,94 +464,121 @@ class Bridge:
         """Bind a reconnecting session's persisted sources to a fresh route."""
         if not model_id or not session_id:
             return
-        with self.mutex:
-            session = self.state.get('sessions', {}).get(session_id)
-            rows = list((session or {}).get('files', {}).values())
-            if self.rebound.get(session_id) == model_id:
-                return
-            first = session_id not in self.rebound
-        for row in rows:
-            sid = row.get('engine_id')
-            if row.get('converting'):
-                row['chat_model_id'] = model_id
-                continue
-            if not sid:
-                continue
-            self.api('/sources/'+sid+'/options', {'chat_model_id':model_id}, 'PATCH')
-            row['chat_model_id'] = model_id
-        with self.mutex:
-            if session is not None:
-                self.rebound[session_id] = model_id
-                if first:
-                    with self.session_scope(session_id):
-                        for row in rows:
-                            if row.get('converting'):
-                                self.schedule(Path(row['path']), row)
-                self.persist()
+        with self.session_locks[session_id]:
+            with self.mutex:
+                session = self.state.get('sessions', {}).get(session_id)
+                rows = list((session or {}).get('files', {}).items())
+                if self.rebound.get(session_id) == model_id:
+                    return
+                first = session_id not in self.rebound
+            for key, row in rows:
+                with self.mutex:
+                    current = (self.state.get('sessions', {}).get(session_id, {})
+                               .get('files', {}).get(key))
+                if current is not row:
+                    continue
+                sid = row.get('engine_id')
+                if row.get('converting'):
+                    with self.mutex:
+                        if (self.state.get('sessions', {}).get(session_id, {})
+                                .get('files', {}).get(key)) is row:
+                            row['chat_model_id'] = model_id
+                    continue
+                if not sid:
+                    continue
+                self.api('/sources/'+sid+'/options', {'chat_model_id':model_id}, 'PATCH')
+                with self.mutex:
+                    if (self.state.get('sessions', {}).get(session_id, {})
+                            .get('files', {}).get(key)) is row:
+                        row['chat_model_id'] = model_id
+            with self.mutex:
+                if session is not None and self.state["sessions"].get(session_id) is session:
+                    self.rebound[session_id] = model_id
+                    if first:
+                        with self.session_scope(session_id):
+                            for _, row in rows:
+                                if row.get('converting'):
+                                    self.schedule(Path(row['path']), row)
+                    self.persist()
+            if any(row.get('replace_job') for _, row in rows):
+                self.replace_builds(only=session_id)
 
     def delete_session(self, session_id):
+        """Serialize purge with same-session rebinds and clear its guard."""
+        with self.session_locks[session_id]:
+            if session_id in self.deleting_sessions:
+                return dict(deleted_sources=0, purged_runs=0, purged_jobs=0,
+                            purged_diagnoses=0, removed_files=0, deferred_deletes=[])
+            self.deleting_sessions.add(session_id)
+            try:
+                return self._delete_session(session_id)
+            finally:
+                self.deleting_sessions.discard(session_id)
+
+    def _delete_session(self, session_id):
         """Purge a host-managed session and its engine/data artifacts.
 
         Engine-side history deletion is authoritative.  Local SQLite and
         export paths are removed after the API call, with locked paths queued
         for the normal retirement collector.
         """
-        with self.mutex:
-            session = self.state.get('sessions', {}).get(session_id)
-            if not session:
-                return dict(deleted_sources=0, purged_runs=0, purged_jobs=0,
-                            purged_diagnoses=0, removed_files=0, deferred_deletes=[])
-            self.rebound.pop(session_id, None)
-            files = session.setdefault('files', {})
-            source_ids = {r.get('engine_id') or r.get('source') for r in files.values()
-                          if r.get('engine_id') or r.get('source')}
-            source_ids.update(r.get('engine_id') for r in session.setdefault('retired', [])
-                              if r.get('engine_id'))
-            project_id = session.get('project_id')
-            run_ids = set(session.setdefault('runs',{}))
-            source_ids.update(session.get('past_sources', []))
-        result = dict(deleted_sources=len(source_ids), purged_runs=len(run_ids),
-                      purged_jobs=0, purged_diagnoses=0, removed_files=0, deferred_deletes=[])
-        if project_id:
-            if not self.started.wait(15) or self.failed or not getattr(self, 'url', None):
-                raise RuntimeError(START_ERROR)
-            payload = {'extra_source_ids': sorted(source_ids)}
-            result.update(self.api('/projects/'+project_id+'?purge_history=true', payload, 'DELETE'))
-        elif source_ids:
-            raise RuntimeError('Source project unavailable')
-        deferred = list(result.get('deferred_deletes', []))
-        for row in [*files.values(), *session.get('retired', [])]:
-            if not row.get('db'):
-                continue
-            path = (self.root / row['db']).resolve()
-            if path.parent != self.root or path.suffix != '.sqlite':
-                raise ValueError('Unexpected database path')
+        with self.session_locks[session_id]:
+            with self.mutex:
+                session = self.state.get('sessions', {}).get(session_id)
+                if not session:
+                    return dict(deleted_sources=0, purged_runs=0, purged_jobs=0,
+                                purged_diagnoses=0, removed_files=0, deferred_deletes=[])
+                self.rebound.pop(session_id, None)
+                files = session.setdefault('files', {})
+                source_ids = {r.get('engine_id') or r.get('source') for r in files.values()
+                              if r.get('engine_id') or r.get('source')}
+                source_ids.update(r.get('engine_id') for r in session.setdefault('retired', [])
+                                  if r.get('engine_id'))
+                project_id = session.get('project_id')
+                run_ids = set(session.setdefault('runs',{}))
+                source_ids.update(session.get('past_sources', []))
+            result = dict(deleted_sources=len(source_ids), purged_runs=len(run_ids),
+                          purged_jobs=0, purged_diagnoses=0, removed_files=0, deferred_deletes=[])
+            if project_id:
+                if not self.started.wait(15) or self.failed or not getattr(self, 'url', None):
+                    raise RuntimeError(START_ERROR)
+                payload = {'extra_source_ids': sorted(source_ids)}
+                result.update(self.api('/projects/'+project_id+'?purge_history=true', payload, 'DELETE'))
+            elif source_ids:
+                raise RuntimeError('Source project unavailable')
+            deferred = list(result.get('deferred_deletes', []))
+            for row in [*files.values(), *session.get('retired', [])]:
+                if not row.get('db'):
+                    continue
+                path = (self.root / row['db']).resolve()
+                if path.parent != self.root or path.suffix != '.sqlite':
+                    raise ValueError('Unexpected database path')
+                try:
+                    path.unlink(missing_ok=True)
+                    result['removed_files'] += 1
+                except OSError:
+                    with self.mutex:
+                        self.state['retired'].append(dict(key='', db=row['db'], detached=True,
+                                                          session_deleted=True))
+                    deferred.append(str(path))
+            export = self.root/'exports'/session_id
             try:
-                path.unlink(missing_ok=True)
-                result['removed_files'] += 1
+                if export.exists():
+                    import shutil
+                    shutil.rmtree(export)
+                    result['removed_files'] += 1
             except OSError:
-                with self.mutex:
-                    self.state['retired'].append(dict(key='', db=row['db'], detached=True,
-                                                      session_deleted=True))
-                deferred.append(str(path))
-        export = self.root/'exports'/session_id
-        try:
-            if export.exists():
-                import shutil
-                shutil.rmtree(export)
-                result['removed_files'] += 1
-        except OSError:
-            deferred.append(str(export))
-        with self.mutex:
-            for row in session.get('retired', []):
-                row['session_deleted'] = True
-            if deferred:
-                self.state.setdefault('delete_retries', []).extend(
-                    p for p in deferred if p not in self.state.get('delete_retries', []))
-                result['deferred_deletes'] = deferred
-            self.state.get('sessions', {}).pop(session_id, None)
-            self.persist()
-        return result
+                deferred.append(str(export))
+            with self.mutex:
+                for row in session.get('retired', []):
+                    row['session_deleted'] = True
+                if deferred:
+                    self.state.setdefault('delete_retries', []).extend(
+                        p for p in deferred if p not in self.state.get('delete_retries', []))
+                    result['deferred_deletes'] = deferred
+                self.state.get('sessions', {}).pop(session_id, None)
+                self.persist()
+            return result
 
     def launch(self, role, args, check, preferred=None, bootstrap=None):
         port = choose_port(preferred)
@@ -755,12 +787,23 @@ class Bridge:
                 if j['kind'] in ('embedding_rebuild','source_build','public_knowledge') and
                 (blocking(j) or (j['status']=='failed' and j.get('resumable')))]
 
+    def _all_file_rows(self, *, rebound_only=False):
+        """Return stable session/key/row triples for recovery bookkeeping."""
+        rows = [] if rebound_only else [
+            (None, key, row) for key, row in dict.get(self.state, 'files', {}).items()]
+        for session_id, session in self.state.get('sessions', {}).items():
+            if rebound_only and session_id not in self.rebound:
+                continue
+            rows.extend((session_id, key, row)
+                        for key, row in session.get('files', {}).items())
+        return rows
+
     def cancel_incompatible(self, jobs, *, keep=None):
         # Write intent first. After a crash the old job may already be
         # cancelled, or the replacement may already exist in the engine.
         while jobs:
             with self.mutex:
-                for row in self.state['files'].values():
+                for _, _, row in self._all_file_rows():
                     for job in jobs:
                         if job['kind']=='source_build' and row.get('engine_id')==job['target_id']:
                             row['replace_job'] = job['id']
@@ -773,8 +816,12 @@ class Bridge:
             if jobs and self.closing.wait(.25):
                 raise InterruptedError
 
-    def replace_builds(self):
-        for row in list(self.state['files'].values()):
+    def replace_builds(self, *, only=None):
+        with self.mutex:
+            snapshot = self._all_file_rows(rebound_only=self.strict_source_chat_model)
+        for session_id, key, row in snapshot:
+            if only is not None and only != session_id:
+                continue
             if not row.get('replace_job'):
                 continue
             sid = row['engine_id']
@@ -788,6 +835,10 @@ class Bridge:
             else:
                 job_id = latest['id']
             with self.mutex:
+                current = (self.state.get('sessions', {}).get(session_id, {}).get('files', {}).get(key)
+                           if session_id else self.state['files'].get(key))
+                if current is not row:
+                    continue
                 row.update(job=job_id, ready=False, resumed=True, retries=0, starter_retries=0,
                            starter_done=False, suggested_questions=[])
                 for k in ('replace_job','error','retry_at','starter','sent_at','awaiting_refresh','none_sent','none_since'):
@@ -863,7 +914,8 @@ class Bridge:
                     return self.activate(name, local, dimension, remaining=retry())
             else:
                 for job in jobs:
-                    if job['status']=='paused' and job['kind']=='source_build' and not cancelling(job):
+                    if (not self.strict_source_chat_model and job['status']=='paused'
+                            and job['kind']=='source_build' and not cancelling(job)):
                         self.api('/jobs/'+job['id']+'/resume', {})
         for entry in models():
             if not entry['is_active']:
