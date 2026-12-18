@@ -433,6 +433,89 @@ class RunService:
                 out.update(loads(row["scope_json"], {}).get("source_ids", []))
         return out
 
+    async def cancel_source(self, source_id: str, *, force: bool = False, timeout: float = 15.0) -> dict[str, Any]:
+        """Drain work belonging to a single physical version."""
+        deadline = asyncio.get_running_loop().time() + timeout
+        with self._lock:
+            active = list(self._tasks)
+            auxiliary = [rid for rid, (_, scope, _) in self._auxiliary.items()
+                         if any(src.id == source_id for src in scope.sources)]
+            saves = [rid for rid, (_, scope, _) in self._result_saves.items()
+                     if any(src.id == source_id for src in scope.sources)]
+        foreground = []
+        for rid in active:
+            row = self.db.one("SELECT scope_json FROM runs WHERE id=?", (rid,))
+            if row and source_id in loads(row["scope_json"], {}).get("source_ids", []):
+                foreground.append(rid)
+        export_active = source_id in self.exports.active_source_ids()
+        if not force and (foreground or export_active):
+            raise Conflict("数据源正在使用中", code="source_in_use",
+                           detail={"active_asks": len(foreground) + int(export_active)})
+
+        # The normal cancellation path releases suspended scopes or transfers
+        # their outstanding cursor work to _result_saves before returning.
+        for rid, (_, scope, _) in list(self._suspended.items()):
+            if any(src.id == source_id for src in scope.sources):
+                self.cancel(rid)
+                if rid in self._result_saves and rid not in saves:
+                    saves.append(rid)
+        with self._lock:
+            for registry, ids in ((self._auxiliary, auxiliary), (self._result_saves, saves)):
+                for rid in ids:
+                    item = registry.get(rid)
+                    if item:
+                        self._cancel.add(rid)
+                        for src in item[1].sources:
+                            if src.id == source_id:
+                                src.cancel_sql()
+                        item[2].cancel()
+
+        # Force is intentionally scoped to foreground runs which reference
+        # this source.  ExportService owns its own worker cancellation.
+        with self._lock:
+            executions = {rid: self._tasks.get(rid) for rid in foreground}
+        if force:
+            for rid in foreground:
+                self.cancel(rid)
+            try:
+                await self.exports.cancel_source(source_id, timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+            except TimeoutError as exc:
+                raise Conflict("取消数据源导出超时", code="source_cancel_timeout") from exc
+
+        async def wait_tasks(ids: list[str], *, include_aux: bool = False) -> None:
+            pending = []
+            with self._lock:
+                for rid in ids:
+                    item = (getattr(self, "_auxiliary", {}) if include_aux else getattr(self, "_result_saves", {})).get(rid)
+                    task = item[2] if item is not None else self._tasks.get(rid)
+                    if task is None:
+                        continue
+                    if isinstance(task, asyncio.Future):
+                        pending.append(task)
+                    else:
+                        pending.append(asyncio.wrap_future(task))
+            if not pending:
+                return
+            remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), remaining)
+
+        try:
+            await wait_tasks(auxiliary, include_aux=True)
+            if force:
+                for task in executions.values():
+                    if task is not None:
+                        future = task if isinstance(task, asyncio.Future) else asyncio.wrap_future(task)
+                        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+                        await asyncio.wait_for(asyncio.gather(future, return_exceptions=True), remaining)
+                # Foreground cleanup can hand off a final cursor save.
+                saves.extend(rid for rid in foreground if rid in self._result_saves)
+            await wait_tasks(saves)
+        except asyncio.TimeoutError as exc:
+            raise Conflict("取消数据源任务超时", code="source_cancel_timeout") from exc
+        return {"source_id": source_id, "cancelled_runs": len(auxiliary) + len(saves) + (len(foreground) if force else 0)}
+
     # ---------- 创建 ----------
     def create(self, body: dict[str, Any]) -> dict[str, Any]:
         key = body.get("request_key")
@@ -443,7 +526,7 @@ class RunService:
             raise ValidationError("request_key 需要 client_ref")
         # The web recalculates access before every attempt. Never return the
         # earlier run id to a retry with a different owner or permission scope.
-        fields = ("project_id", "source_ids", "owner_key", "conversation_key", "table_policy", "collection_policy",
+        fields = ("project_id", "source_ids", "allow_cross_project_sources", "owner_key", "conversation_key", "table_policy", "collection_policy",
                   "resume_run_id", "restart_interrupted", "answer", "chat_model_id")
         identity = {field: body[field] for field in fields if body.get(field) is not None}
         with self._creation_lock:
@@ -454,7 +537,8 @@ class RunService:
                 return {"run_id": existing["id"]}
             return self._create(body, identity)
 
-    def _create(self, body: dict[str, Any], request_identity: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _create(self, body: dict[str, Any], request_identity: dict[str, Any] | None = None,
+                allow_cross_project_sources: bool = False) -> dict[str, Any]:
         if body.get("resume_run_id"):
             return self._resume(body, request_identity)
         question = str(body.get("question") or "")
@@ -467,6 +551,7 @@ class RunService:
         project_id = str(body.get("project_id") or "")
         self.catalog.get_project(project_id)
         source_ids = body.get("source_ids", "all")
+        allow_cross_project = bool(body.get("allow_cross_project_sources", False)) or allow_cross_project_sources
         source_records = self.catalog.list_sources(project_id)
         queryable = {s["id"] for s in source_records if s["queryable"]}
         if source_ids == "all" or source_ids is None:
@@ -474,10 +559,22 @@ class RunService:
         else:
             if not isinstance(source_ids, list) or not source_ids:
                 raise ValidationError("source_ids 必须是非空列表或 \"all\"")
-            missing = [s for s in source_ids if s not in queryable]
+            chosen = list(dict.fromkeys(str(s) for s in source_ids))
+            if allow_cross_project:
+                resolved = []
+                for sid in chosen:
+                    try:
+                        record = self.catalog.get_source(sid)
+                    except NotFound as exc:
+                        raise Unprocessable(f"数据源不可用：{sid}", code="source_not_ready") from exc
+                    if not record.get("queryable"):
+                        raise Unprocessable(f"数据源不可用：{sid}", code="source_not_ready")
+                    resolved.append(record)
+                source_records = list({row["id"]: row for row in [*source_records, *resolved]}.values())
+                queryable.update(row["id"] for row in resolved)
+            missing = [s for s in chosen if s not in queryable]
             if missing:
                 raise Unprocessable(f"数据源不可用（不存在、不属于该项目或知识库需要重建）：{', '.join(missing)}", code="source_not_ready")
-            chosen = list(source_ids)
         if not chosen:
             raise Unprocessable("项目内没有可查询的数据源", code="no_sources")
         model = self.models.get_chat(body["chat_model_id"]) if body.get("chat_model_id") else self.models.default_chat()
@@ -868,6 +965,12 @@ class RunService:
         return active, embed_client, pinned, self.models.chat_client(chat_model_id), self.models.get_chat(chat_model_id).model
 
     async def _execute(self, run_id: str, scope_ids: list[str], chat_model_id: str, question: str, history: list, parent: str | None, resume_answer: dict | None, table_policy: dict[str, TablePolicy] | None = None, followups: bool = True, pinned: dict[str, int] | None = None, chart: bool = True, owner: str = "", proposals: bool = True, diagnostics: bool = False) -> None:
+        # The Future returned by run_coroutine_threadsafe becomes cancelled
+        # before coroutine cleanup finishes. Retain the actual task so a purge
+        # can await SQL cursor and workspace disposal.
+        with self._lock:
+            if run_id in self._tasks:
+                self._tasks[run_id] = asyncio.current_task()
         watch = Stopwatch()
         from .event_delivery import BufferedEventEmitter, PublicKnowledgeProvenance, event_buffer_bytes
         provenance = PublicKnowledgeProvenance(self.db)

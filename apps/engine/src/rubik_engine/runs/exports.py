@@ -536,6 +536,24 @@ class ExportService:
         for row in self.db.query("SELECT export_id FROM result_exports WHERE run_id=? AND status IN ('queued','running')", (run_id,)):
             self.cancel(run_id, row["export_id"])
 
+    async def cancel_source(self, source_id: str, *, timeout: float = 15.0) -> dict[str, int]:
+        """Cancel this source's exports and wait for worker threads to exit."""
+        with self._lock:
+            ids = [export_id for export_id, (_, _, source) in self._jobs.items() if source.id == source_id]
+            threads = [self._jobs[export_id][0] for export_id in ids if export_id in self._jobs]
+        rows = self.db.query("SELECT run_id, export_id FROM result_exports WHERE source_id=? AND status IN ('queued','running')", (source_id,))
+        for row in rows:
+            self.cancel(row["run_id"], row["export_id"])
+        deadline = asyncio.get_running_loop().time() + max(0.0, float(timeout))
+        for thread in threads:
+            remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+            if remaining <= 0:
+                raise TimeoutError("export cancellation timed out")
+            await asyncio.to_thread(thread.join, remaining)
+            if thread.is_alive():
+                raise TimeoutError("export cancellation timed out")
+        return {"cancelled": len(rows)}
+
     def cleanup(self) -> int:
         if (self.directory / "session-inputs").exists():
             self.session_snapshots.cleanup()
@@ -586,4 +604,7 @@ class ExportService:
 
     def active_source_ids(self) -> set[str]:
         with self._lock:
-            return {source.id for _, _, source in self._jobs.values()}
+            active = {source.id for _, _, source in self._jobs.values()}
+        active.update(row["source_id"] for row in self.db.query(
+            "SELECT DISTINCT source_id FROM result_exports WHERE status IN ('queued','running')"))
+        return active

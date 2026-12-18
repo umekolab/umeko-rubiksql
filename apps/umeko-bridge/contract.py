@@ -12,7 +12,7 @@ from mcp.types import CallToolResult, TextContent
 
 import rubik
 
-VERSION='0.2.0'
+VERSION='0.3.0'
 
 
 class Record(BaseModel):
@@ -22,22 +22,25 @@ class Record(BaseModel):
 class FileInfo(Record):
     file: str
     source_id: str | None
-    state: Literal['received','reading','learning','resuming','rebuilding','ready','failed']
+    state: Literal['received','reading','learning','resuming','rebuilding','ready','paused','failed']
     progress: int | None = Field(ge=0,le=100)
-    error_code: Literal['file_error','build_error'] | None
+    error_code: Literal['file_error','build_error','chat_model_required'] | None
+    scope: Literal['session','project','global'] | None = None
+    scope_id: str | None = None
     starters: list[str] = Field(max_length=5)
 
 
 class Versions(Record):
     engine: str | None
-    bridge: Literal['0.2.0']
+    bridge: Literal['0.3.0']
     schema_version: int | None = Field(alias='schema')
     embed_model: str
 
 
 class Status(Record):
     file: FileInfo | None
-    error_code: Literal['source_not_found'] | None
+    error_code: Literal['source_not_found','ambiguous_source'] | None
+    candidates: list[dict] | None = None
     versions: Versions
 
 
@@ -60,14 +63,28 @@ def result(text,data=None):
                           is_error=text==rubik.START_ERROR)
 
 
-def status(b,source):
+def status(b,source=None,scope=None):
     b.started.wait()
     if b.failed:
         return result(rubik.START_ERROR)
     data=dict(file=None,error_code=None,versions=versions(b.root,b))
     with b.mutex:
+        ambiguity = None
         try:
-            row=b.select(source)
+            resolver = getattr(b, '_resolve_row', None)
+            if resolver is not None:
+                row, ambiguity = resolver(source, scope=scope)
+                if row is None:
+                    if ambiguity:
+                        data.update(ambiguity)
+                        data['error_code'] = 'ambiguous_source'
+                    elif source is None:
+                        return result(rubik.EMPTY,data)
+                    else:
+                        data['error_code']='source_not_found'
+                    return result(rubik.SOURCE_ERROR,data)
+            else:
+                row=b.select(source)
         except ValueError:
             if source is None:
                 return result(rubik.EMPTY,data)
@@ -79,6 +96,10 @@ def status(b,source):
             state='failed'
             error='file_error' if row['error']==rubik.FILE_ERROR else 'build_error'
             pct=None
+        elif row.get('paused') or row.get('state') == 'paused':
+            state='paused'
+            error='chat_model_required' if row.get('error_code') == 'chat_model_required' else None
+            pct=row.get('progress_pct')
         elif row.get('converting'):
             state='reading' if row.get('reading') else 'received'
         elif b.state.get('rebuild') and not b.available.is_set():
@@ -88,8 +109,9 @@ def status(b,source):
             state='ready'
         else:
             state='resuming' if row.get('resumed') else 'learning'
-        data['file']=dict(file=row['name'],source_id=row.get('engine_id'),state=state,
-                          progress=pct,error_code=error,starters=row.get('suggested_questions',[]))
+        data['file']=dict(file=row['name'],source_id=row.get('source_id') or row.get('engine_id'),state=state,
+                          progress=pct,error_code=error,starters=row.get('suggested_questions',[]),
+                          scope=row.get('scope'),scope_id=row.get('scope_id'))
         return result(b.line(row),data)
 
 

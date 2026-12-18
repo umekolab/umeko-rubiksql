@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from typing import Any
 from urllib.parse import quote
 from uuid import UUID
@@ -384,9 +385,35 @@ async def source_delete_summary(source_id: str, svc: Services = Depends(services
     return await asyncio.to_thread(svc.catalog.delete_summary, source_id, svc.user_rules)
 
 
-@router.delete("/sources/{source_id}", status_code=204)
-def delete_source(source_id: str, svc: Services = Depends(services)) -> None:
-    svc.catalog.delete_source(source_id, in_use=source_id in svc.runs.active_source_ids())
+@router.delete("/sources/{source_id}", response_model=None)
+async def delete_source(source_id: str, svc: Services = Depends(services), purge: bool = Query(False), force: bool = Query(False)) -> Response | dict:
+    if not purge:
+        svc.catalog.delete_source(source_id, in_use=source_id in svc.runs.active_source_ids())
+        return Response(status_code=204)
+
+    from ..errors import Conflict
+    from ..jobs.dependencies import assert_source_deletable
+    source = svc.catalog.get_source(source_id)
+    assert_source_deletable(svc.jobs.db, source_id, has_knowledge=source["active_version"] is not None, purge=True)
+
+    # Purge owns cancellation of all in-memory work before the source row is
+    # removed.  RunService scopes this to the requested source and protects
+    # foreground asks unless force=True.
+    await svc.runs.cancel_source(source_id, force=force, timeout=15.0)
+    svc.assist.cancel_source(source_id)
+    if not await svc.assist.wait_source_cancelled(source_id, timeout=15.0):
+        raise Conflict("取消推荐问题生成超时", code="source_cancel_timeout")
+    for row in svc.jobs.db.query("SELECT id FROM jobs WHERE target_id=? AND kind IN ('source_build','public_knowledge') AND status IN ('queued','running','pausing','paused','cancelling')", (source_id,)):
+        svc.jobs.cancel(row["id"])
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        active_jobs = svc.jobs.db.query("SELECT id FROM jobs WHERE target_id=? AND kind IN ('source_build','public_knowledge') AND status IN ('queued','running','pausing','paused','cancelling')", (source_id,))
+        if not active_jobs:
+            break
+        await asyncio.sleep(0.05)
+    if active_jobs:
+        raise Conflict("取消数据源构建超时", code="source_cancel_timeout")
+    return svc.catalog.delete_source(source_id, in_use=False, purge=True, force=force) or {"deleted_source_id": source_id}
 
 
 @router.get("/sources/{source_id}/table-names")

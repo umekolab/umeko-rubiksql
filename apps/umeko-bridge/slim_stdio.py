@@ -22,6 +22,90 @@ CHAT_FIELDS = ("URL", "KEY", "MODEL")
 POLL_SECONDS = 60.0
 UNAUTHORIZED_GRACE = 2.5
 
+# Keep the discovery handshake self contained.  This is deliberately a plain
+# JSON value so importing this adapter never imports the MCP SDK or rubik.
+_TOOL_SCHEMAS = [
+    {
+        "name": "add_data_file",
+        "description": "学习本地 Excel 或 CSV 文件，传入附件的绝对路径。",
+        "inputSchema": {"properties": {"path": {"title": "Path", "type": "string"}},
+                        "required": ["path"], "title": "add_data_fileArguments", "type": "object"},
+        "outputSchema": {"properties": {"result": {"title": "Result", "type": "string"}},
+                         "required": ["result"], "title": "add_data_fileOutput", "type": "object"},
+    },
+    {
+        "name": "data_status",
+        "description": "返回学习进度，默认最近添加的数据。",
+        "inputSchema": {"properties": {
+            "source": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Source"},
+            "scope": {"anyOf": [{"enum": ["session", "project", "global"], "type": "string"}, {"type": "null"}], "default": None, "title": "Scope"},
+        }, "title": "data_statusArguments", "type": "object"},
+        "outputSchema": {
+            "$defs": {
+                "FileInfo": {"additionalProperties": False, "properties": {
+                    "file": {"title": "File", "type": "string"},
+                    "source_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "title": "Source Id"},
+                    "state": {"enum": ["received", "reading", "learning", "resuming", "rebuilding", "ready", "paused", "failed"], "title": "State", "type": "string"},
+                    "progress": {"anyOf": [{"maximum": 100, "minimum": 0, "type": "integer"}, {"type": "null"}], "title": "Progress"},
+                    "error_code": {"anyOf": [{"enum": ["file_error", "build_error", "chat_model_required"], "type": "string"}, {"type": "null"}], "title": "Error Code"},
+                    "scope": {"anyOf": [{"enum": ["session", "project", "global"], "type": "string"}, {"type": "null"}], "default": None, "title": "Scope"},
+                    "scope_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Scope Id"},
+                    "starters": {"items": {"type": "string"}, "maxItems": 5, "title": "Starters", "type": "array"},
+                }, "required": ["file", "source_id", "state", "progress", "error_code", "starters"], "title": "FileInfo", "type": "object"},
+                "Versions": {"additionalProperties": False, "properties": {
+                    "engine": {"anyOf": [{"type": "string"}, {"type": "null"}], "title": "Engine"},
+                    "bridge": {"const": "0.3.0", "title": "Bridge", "type": "string"},
+                    "schema": {"anyOf": [{"type": "integer"}, {"type": "null"}], "title": "Schema"},
+                    "embed_model": {"title": "Embed Model", "type": "string"},
+                }, "required": ["engine", "bridge", "schema", "embed_model"], "title": "Versions", "type": "object"},
+            },
+            "additionalProperties": False,
+            "properties": {
+                "file": {"anyOf": [{"$ref": "#/$defs/FileInfo"}, {"type": "null"}]},
+                "error_code": {"anyOf": [{"enum": ["source_not_found", "ambiguous_source"], "type": "string"}, {"type": "null"}], "title": "Error Code"},
+                "candidates": {"anyOf": [{"items": {"additionalProperties": True, "type": "object"}, "type": "array"}, {"type": "null"}], "default": None, "title": "Candidates"},
+                "versions": {"$ref": "#/$defs/Versions"},
+            },
+            "required": ["file", "error_code", "versions"], "title": "Status", "type": "object",
+        },
+    },
+    {
+        "name": "list_data",
+        "description": "列出可以引用的数据源、文件名和进度。",
+        "inputSchema": {"properties": {}, "title": "list_dataArguments", "type": "object"},
+        "outputSchema": {"properties": {"result": {"anyOf": [{"items": {"additionalProperties": True, "type": "object"}, "type": "array"}, {"type": "string"}], "title": "Result"}}, "required": ["result"], "title": "list_dataOutput", "type": "object"},
+    },
+    {
+        "name": "ask",
+        "description": "提问，或用 run_id 回答澄清问题。返回所用文件、答案、SQL 和完整 CSV 路径。",
+        "inputSchema": {"properties": {
+            "question": {"title": "Question", "type": "string"},
+            "source": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Source"},
+            "run_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Run Id"},
+            "scope": {"anyOf": [{"enum": ["session", "project", "global"], "type": "string"}, {"type": "null"}], "default": None, "title": "Scope"},
+        }, "required": ["question"], "title": "askArguments", "type": "object"},
+    },
+]
+
+
+def _local_handshake(message):
+    """Return a JSON-RPC response for lazy, SDK-free protocol methods."""
+    method = message.get("method")
+    request_id = message.get("id")
+    if request_id is None:
+        return None
+    if method == "initialize":
+        return {"jsonrpc": "2.0", "id": request_id, "result": {
+            "protocolVersion": os.environ.get("MCP_PROTOCOL_VERSION", "2025-03-26"),
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "rubik", "version": "0.3.0"},
+        }}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": request_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": _TOOL_SCHEMAS}}
+    return None
+
 
 def _home():
     value = os.environ.get("RUBIK_HOME", "").strip()
@@ -90,6 +174,7 @@ class Call:
 class Adapter:
     def __init__(self, root):
         self.root = root
+        self.lazy = os.environ.get("RUBIK_LAZY_DAEMON", "0") == "1"
         self.lock = threading.RLock()
         self.discovery = threading.Lock()
         self.ready = None
@@ -135,7 +220,10 @@ class Adapter:
                     body = response.read()
                     if response.status == 401:
                         unauthorized = unauthorized or time.monotonic()
-                        if time.monotonic() - unauthorized >= UNAUTHORIZED_GRACE:
+                        # A lazy pipe can receive its first call before the host
+                        # has finished posting its session to the new daemon.
+                        grace = 6.0 if self.lazy else UNAUTHORIZED_GRACE
+                        if time.monotonic() - unauthorized >= grace:
                             return None, "session token rejected"
                     elif response.status == 200:
                         health = json.loads(body)
@@ -278,6 +366,16 @@ class Adapter:
 
     def handle(self, message):
         if not isinstance(message, dict):
+            return
+        # In lazy mode the complete handshake is answered in-process.  In
+        # particular, no descriptor read or socket probe occurs until a real
+        # tools/call arrives and enters request()/discover().
+        if self.lazy and message.get("method") in {"initialize", "ping", "tools/list"}:
+            value = _local_handshake(message)
+            if value is not None:
+                self.write(value)
+            return
+        if self.lazy and message.get("method") == "notifications/initialized":
             return
         if message.get("method") == "notifications/cancelled":
             with self.lock:

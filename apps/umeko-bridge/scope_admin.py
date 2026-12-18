@@ -1,0 +1,280 @@
+"""Persistent source administration helpers for the shared bridge."""
+from __future__ import annotations
+import os, re, sqlite3, time
+import httpx
+from contextlib import closing
+from pathlib import Path
+from uuid import uuid4
+
+SCOPE_RE = re.compile(r"^(?:global|[0-9a-f]{12,32})$", re.ASCII)
+SESSION_RE = re.compile(r"^[0-9a-f]{12,32}$", re.ASCII)
+EXTENSIONS = frozenset((".csv", ".xlsx", ".xls"))
+
+class AdminError(Exception):
+    def __init__(self, status, payload):
+        super().__init__(str(payload))
+        self.status = status
+        self.payload = payload
+
+def _inspect(path):
+    """Read schema and counts from an immutable SQLite file, with no engine."""
+    path=Path(path)
+    if not path.is_file(): return [], None
+    tables=[]
+    try:
+        uri=path.resolve().as_uri()+"?mode=ro"
+        with closing(sqlite3.connect(uri,uri=True)) as db:
+            db.execute("PRAGMA query_only=ON")
+            names=[r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+            for name in names:
+                escaped=name.replace('"','""')
+                cols=[{"name":r[1],"type":r[2] or "TEXT"} for r in db.execute(f'PRAGMA table_info("{escaped}")')]
+                count=db.execute(f'SELECT COUNT(*) FROM "{escaped}"').fetchone()[0]
+                tables.append({"name":name,"row_count":int(count),"column_count":len(cols),"columns":cols})
+    except (OSError,sqlite3.Error): return [], None
+    return tables,sum(t["row_count"] for t in tables)
+
+def _kind(scope_id, kind=None):
+    if not isinstance(scope_id,str) or not SCOPE_RE.fullmatch(scope_id):
+        raise AdminError(400,{"error":"invalid_scope_id"})
+    expected="global" if scope_id=="global" else "project"
+    if kind is not None and kind != expected:
+        raise AdminError(400,{"error":"scope_kind_mismatch"})
+    return expected
+
+def _item(row, owner_id, kind):
+    state = row.get("state", "learning")
+    if row.get("error"):
+        state = "failed"
+    elif row.get("ready"):
+        state = "ready"
+    elif row.get("converting"):
+        state = "reading" if row.get("reading") else "received"
+    return {"source_id":row.get("source_id") or row.get("source") or "",
+            "engine_id":row.get("engine_id", row.get("source")),
+            "scope_id":owner_id,"kind":kind,"name":row.get("name"),
+            "path":row.get("path"),"filename":Path(row.get("path") or "").name,
+            "state":state,
+            "progress":row.get("progress",row.get("progress_pct",0)),
+            "profiled":bool(row.get("profiled",row.get("profile_columns",False))),
+            "tables":row.get("tables") or [],"row_count_total":row.get("row_count_total"),
+            "error":row.get("error"),"error_code":row.get("error_code"),
+            "starters":row.get("suggested_questions",row.get("starters",[])),
+            "created_at":row.get("created_at"),"updated_at":row.get("updated_at"),
+            "pending_rebuild":_item(row["pending_rebuild"],owner_id,kind) if row.get("pending_rebuild") else None}
+
+def read_sources(root,state,kind,owner_id,source_id=None):
+    """Return persisted source rows. Safe when no Bridge/engine exists."""
+    if kind=="session":
+        if not SESSION_RE.fullmatch(owner_id or ""): raise AdminError(400,{"error":"invalid_session_id"})
+    else: _kind(owner_id,kind)
+    group = "sessions" if kind == "session" else "scopes"
+    files = state.get(group, {}).get(owner_id, {}).get("files", {})
+    if source_id is not None:
+        row=next((r for r in files.values() if r.get("source_id",r.get("source"))==source_id),None)
+        if row is None: raise AdminError(404,{"error":"source_not_found"})
+        tables=row.get("tables")
+        if not tables:
+            db=row.get("db")
+            if not db or (Path(root)/db).resolve().parent != Path(root).resolve() or not (Path(root)/db).is_file(): raise AdminError(409,{"error":"schema_not_ready"})
+            tables,total=_inspect(Path(root)/db); row["tables"],row["row_count_total"]=tables,total
+        return {"source_id":source_id,"scope_id":owner_id,"tables":tables}
+    return {"scope_id":owner_id,"kind":kind,"sources":[_item(r,owner_id,kind) for r in files.values()]}
+
+def _path(value):
+    try: p=Path(value).resolve(strict=True)
+    except (OSError,ValueError,RuntimeError): raise AdminError(400,{"error":"invalid_path"})
+    if not p.is_file() or p.suffix.lower() not in EXTENSIONS: raise AdminError(400,{"error":"invalid_path"})
+    return p
+
+def _new_id(): return "src_"+uuid4().hex[:16]
+
+class AdminMixin:
+    def _owners(self):
+        for kind, group in (('session', 'sessions'), ('project', 'scopes')):
+            for owner_id, owner in self.state.get(group, {}).items():
+                yield owner.get('kind', kind), owner_id, owner
+
+    def _purge_version(self, row, force):
+        result = {}
+        engine = row.get('engine_id')
+        if engine:
+            try:
+                result = self.api('/sources/'+engine+'?purge=true&force='+str(force).lower(),
+                                  method='DELETE') or {}
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 404:
+                    raise
+        deferred = result.get('deferred_deletes', [])
+        removed = result.get('removed_files', 0)
+        if row.get('db'):
+            path = (self.root/row['db']).resolve()
+            if path.parent != self.root.resolve() or path.suffix != '.sqlite':
+                raise ValueError('invalid database path')
+            try:
+                path.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                deferred.append(str(path))
+        with self.mutex:
+            if deferred:
+                self.state['delete_retries'].extend(deferred)
+                self.persist()
+        return result.get('purged_jobs', 0), removed, deferred
+
+    def _discard_candidate(self, owner, row):
+        with self.mutex:
+            candidate = row.pop('pending_rebuild', None)
+            if not candidate:
+                return
+            candidate['cancelled'] = True
+            owner.setdefault('retired', []).append(candidate)
+            self.persist()
+        self._purge_version(candidate, True)
+        with self.mutex:
+            owner['retired'].remove(candidate)
+            self.persist()
+
+    def admin_source(self, kind, owner_id, source_id, action, body, model_id, force):
+        if action == 'add':
+            self.owner_project(kind, owner_id)
+        lock = self._session_lock((kind, owner_id, source_id))
+        with lock:
+            with self.mutex:
+                group = 'sessions' if kind == 'session' else 'scopes'
+                owner = self.state.get(group, {}).get(owner_id)
+                if not owner or (kind == 'session' and owner_id in self.deleting_sessions):
+                    raise AdminError(404, {'error':'owner_not_found'})
+                files = owner['files']
+                key = next((k for k,r in files.items()
+                            if source_id and (r.get('source_id') or r.get('source')) == source_id), None)
+                row = files.get(key)
+                if action != 'add' and not row:
+                    raise AdminError(404, {'error':'source_not_found'})
+                if action == 'delete':
+                    retired = [r for r in owner.get('retired', [])
+                               if r.get('source_id') == source_id or r.get('key') == key]
+                    pins = sum(self.pins.get(r.get('engine_id'), 0) for r in [row, *retired])
+                    if pins and not force:
+                        raise AdminError(409, {'error':'source_in_use', 'active_asks':pins})
+                    self.deleting_sources.add((kind, owner_id, source_id))
+                    row['cancelled'] = True
+                else:
+                    path = _path(body.get('path') or (row or {}).get('path'))
+                    for other in files.values():
+                        if other is row or other.get('cancelled'):
+                            continue
+                        if os.path.normcase(str(Path(other['path']).resolve())) == os.path.normcase(str(path)):
+                            raise AdminError(409, {'error':'duplicate_source',
+                                                   'source_id':other.get('source_id') or other.get('source')})
+                    if row and row.get('converting'):
+                        raise AdminError(409, {'error':'source_building'})
+            if action == 'delete':
+                try:
+                    self._discard_candidate(owner, row)
+                    results = [self._purge_version(r, force) for r in [row, *retired]]
+                    with self.mutex:
+                        files.pop(key, None)
+                        for old in retired:
+                            if old in owner['retired']:
+                                owner['retired'].remove(old)
+                        self.persist()
+                    return dict(deleted_source_id=source_id, scope_id=owner_id,
+                                purged_jobs=sum(r[0] for r in results),
+                                removed_files=sum(r[1] for r in results),
+                                deferred_deletes=[p for r in results for p in r[2]])
+                finally:
+                    with self.mutex:
+                        self.deleting_sources.discard((kind, owner_id, source_id))
+                        if files.get(key) is row:
+                            row.pop('cancelled', None)
+                            self.persist()
+            if row:
+                self._discard_candidate(owner, row)
+            now = time.time()
+            sid = source_id or _new_id()
+            target = dict(source_id=sid, source=sid, engine_id=None, db=uuid4().hex+'.sqlite',
+                          name=body.get('name') or (row or {}).get('name') or path.name,
+                          path=str(path), ready=False, converting=True, progress_pct=0,
+                          profile_columns=bool(model_id), chat_model_id=model_id,
+                          starter_done=not model_id, suggested_questions=[], retries=0,
+                          created_at=(row or {}).get('created_at', now), updated_at=now,
+                          project_id=owner['project_id'], state='received')
+            with self.mutex:
+                if row:
+                    row['pending_rebuild'] = target
+                else:
+                    files[sid] = row = target
+                self.persist()
+                result = _item(row, owner_id, kind)
+                self.schedule(path, target)
+                return result
+
+    def recover_admin_scopes(self):
+        with self.mutex:
+            for kind, owner_id, owner in self._owners():
+                for row in owner['files'].values():
+                    row.pop('cancelled', None)
+                    if row.get('ready') and ('profile_columns' in row or kind != 'session'):
+                        row['starter_done'] = True
+                    candidate = row.get('pending_rebuild')
+                    if candidate and candidate.get('profile_columns'):
+                        owner.setdefault('retired', []).append(row.pop('pending_rebuild'))
+                        candidate['cancelled'] = True
+                        continue
+                    target = candidate or row
+                    if target.get('ready') or target.get('error') or 'profile_columns' not in target:
+                        continue
+                    target['project_id'] = owner['project_id']
+                    if target['profile_columns']:
+                        target.update(state='paused', error_code='chat_model_required',
+                                      converting=False, chat_model_id=None)
+                    elif target.get('converting') or not target.get('job'):
+                        target.update(converting=True, state='received')
+                        self.schedule(Path(target['path']), target)
+                    else:
+                        target.update(state='learning', error_code=None)
+            self.persist()
+
+    def monitor_admin_scopes(self):
+        with self.mutex:
+            owners = list(self._owners())
+        for kind, owner_id, owner in owners:
+            with self.mutex:
+                rows = list(owner['files'].values())
+                retired = list(owner.get('retired', []))
+            for row in rows:
+                target = row.get('pending_rebuild') or row
+                if ('profile_columns' not in target or target.get('cancelled') or row.get('cancelled')
+                        or target.get('converting') or target.get('error') or target.get('state') == 'paused'):
+                    continue
+                try:
+                    if not target.get('ready'):
+                        self.refresh(target)
+                    elif not target.get('starter_done') and target is row:
+                        with self.state.activate(owner):
+                            self.generation(row)
+                    if target is not row and target.get('ready'):
+                        with self.mutex:
+                            if row.get('pending_rebuild') is not target or row.get('cancelled'):
+                                continue
+                            owner.setdefault('retired', []).append(dict(
+                                db=row.get('db'), engine_id=row.get('engine_id'), source_id=row.get('source_id') or row.get('source')))
+                            row.clear()
+                            row.update(target, updated_at=time.time())
+                            self.persist()
+                except (httpx.HTTPError, KeyError, ValueError):
+                    continue
+            for old in retired:
+                if not old.get('source_id') or self.pins.get(old.get('engine_id')):
+                    continue
+                with self._session_lock((kind, owner_id, old['source_id'])):
+                    if old not in owner['retired']:
+                        continue
+                    try:
+                        self._purge_version(old, bool(old.get('cancelled')))
+                    except httpx.HTTPError:
+                        continue
+                    with self.mutex:
+                        owner['retired'].remove(old)
+                        self.persist()

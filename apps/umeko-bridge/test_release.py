@@ -160,7 +160,7 @@ asyncio.run(main())"""
     def test_port_and_version(self):
         with relay.bind() as occupied, relay.bind(occupied.getsockname()[1]) as free:
             self.assertNotEqual(occupied.getsockname(),free.getsockname())
-        newer=dict(shared.identity(),version='0.3.0')
+        newer=dict(shared.identity(),version='0.4.0')
         self.assertTrue(shared.compatible(newer,shared.identity()))
         for field in ('model','weights','hb_root'):
             self.assertFalse(shared.compatible(newer,dict(shared.identity(),**{field:'other'})))
@@ -177,7 +177,7 @@ asyncio.run(main())"""
         old=shared.identity()
         root=rubik.resolve_homes().hb_root
         self.assertEqual(old.get('hb_root'),str(root))
-        newer=dict(old,version='0.3.0',hb_home=str(root/'v2'))
+        newer=dict(old,version='0.4.0',hb_home=str(root/'v2'))
         self.assertTrue(shared.compatible(newer,old))
         self.assertFalse(shared.compatible(old,newer))
         self.assertFalse(shared.compatible(dict(old,hb_home=newer['hb_home']),old))
@@ -509,6 +509,14 @@ class Integration(test_shared.SharedTests):
                     await self.gone(group)
                 finally:
                     release.set()
+                if taken == 'chat':
+                    # Chat and embedding share a relay in modern stores. Model
+                    # a stale chat-only route while leaving the embedding
+                    # checkpoint's endpoint unchanged.
+                    old = [rubik.choose_port()]
+                    with closing(sqlite3.connect(self.home/'data/engine.db')) as db:
+                        db.execute("UPDATE chat_models SET base_url=?", (f'http://127.0.0.1:{old[0]}/v1',))
+                        db.commit()
                 initial=len(first.calls)
                 hits=[]
                 class Occupied(BaseHTTPRequestHandler):
@@ -643,6 +651,9 @@ class Integration(test_shared.SharedTests):
             self.assertNotEqual(old,self.info()['pid'])
             print('retirement window recovered')
             for role in ('engine','embed'):
+                if role == 'embed':
+                    # A status-only reconnect leaves the embed worker asleep.
+                    await self.ask(b,'one')
                 worker=next(p for p in matching(self.home) if role in p.cmdline())
                 subprocess.run(['taskkill','/pid',str(worker.pid),'/T','/F'],check=True,stdout=-3,creationflags=subprocess.CREATE_NO_WINDOW)
                 self.assertEqual((await self.status(b,self.file.name))['file']['source_id'],sid)
@@ -860,7 +871,8 @@ class Integration(test_shared.SharedTests):
             env['RUBIK_IDLE_SECONDS']='80'
             older=self.root/'older'
             older.mkdir()
-            for name in ('rubik.py','shared.py','relay.py','contract.py','ingest.py','embed.py'):
+            for name in ('rubik.py','shared.py','relay.py','contract.py','ingest.py','embed.py',
+                         'scope_admin.py','scope_query.py'):
                 shutil.copyfile(Path(__file__).with_name(name),older/name)
                 os.utime(older/name,(1000000000,1000000000))
             async with client(self.job,env,older/'rubik.py') as a,self.start(dict(env,RUBIK_HOME=str(second))) as b:

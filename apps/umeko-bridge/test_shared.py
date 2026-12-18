@@ -317,6 +317,7 @@ class SharedTests(unittest.TestCase):
             print('survived tree kill and idle deadline during wording')
             await self.gone(group)
             self.assertEqual((await self.call(b,'data_status')).splitlines()[0],READY)
+            await self.ask(b,'one')  # wake the on-demand embedding worker
             group=self.processes()
             print('connected client restarted service')
             job.close()
@@ -337,6 +338,7 @@ class SharedTests(unittest.TestCase):
         env=self.env(fresh,'new')
         async with client(None,env) as a:
             self.assertEqual((await self.call(a,'data_status')).splitlines()[0],READY)
+            await self.ask(a,'new')
             self.assertFalse(old.exists())
             print('post-kill retired file removed')
             group=self.processes()

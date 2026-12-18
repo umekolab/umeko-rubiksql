@@ -1415,7 +1415,13 @@ class JobService:
                 self._promote_readings(source_id, version)
 
             await self._publication_worker(publish)
-            await self._generate_starters(run, builder)
+            # Local-only builds deliberately do not initialize AssistService.
+            # This keeps a missing transient chat credential from turning a
+            # successful SQLite/embedding build into ``chat_model_missing``.
+            if builder.inp.chat_client is not None and not (
+                self.settings.strict_source_chat_model and not builder.inp.options.get("chat_model_id")
+            ):
+                await self._generate_starters(run, builder)
             await self._storage(self._progress, job_id, "publish", 100, "新版本知识库已启用，接入完成", stage_progress=100)
             await self._publication_worker(lambda: self._finish(job_id, "done", warnings=convert_warnings + builder.warnings))
         finally:

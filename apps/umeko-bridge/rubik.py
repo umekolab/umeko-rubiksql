@@ -312,7 +312,11 @@ def bind_services(services, chat, embedding):
             models.update_embedding(item.id, dict(base_url=embedding['base_url']))
 
 
-class Bridge:
+from scope_admin import AdminMixin, _inspect
+from scope_query import QueryMixin
+
+
+class Bridge(AdminMixin, QueryMixin):
     strict_source_chat_model = False
 
     def __init__(self, chat=None):
@@ -386,6 +390,8 @@ class Bridge:
             row.setdefault('progress_pct',100 if row['ready'] else (0 if row.get('converting') else 30))
             if not row['ready'] and row.get('job'):
                 row['resumed'] = True
+        self.deleting_sources = set()
+        self.state.setdefault('scopes', {})
         self.collect_old(detached_only=True)
         self.persist()
 
@@ -430,11 +436,31 @@ class Bridge:
             session.setdefault('runs',{})
             session.setdefault('run_sources',{})
             session.setdefault('retired',[])
-            if not session.get('project_id'):
-                session['project_id'] = self.api('/projects', {'name': 'Session-' + session_id})['id']
-            session['project'] = session['project_id']
-            self.persist()
-            return dict(session_id=session_id,project_id=session.get('project_id'))
+            session.setdefault('project_id', session.get('project'))
+            if session['project_id']:
+                session['project'] = session['project_id']
+            return session
+
+    def owner_project(self, kind, owner_id):
+        """Serialize project allocation per owner without blocking other sessions."""
+        session = kind == 'session'
+        lock_key = owner_id if session else 'scope:' + owner_id
+        with self._session_lock(lock_key):
+            with self.mutex:
+                if session:
+                    owner = self.state['sessions'][owner_id]
+                else:
+                    owner = self.state.setdefault('scopes', {}).setdefault(owner_id, dict(
+                        scope_id=owner_id, kind=kind, project_id=None, files={}, retired=[], past_sources=[]))
+                if owner.get('project_id'):
+                    return owner['project_id']
+            project = self.api('/projects', {'name': kind.title() + '-' + owner_id})['id']
+            with self.mutex:
+                owner['project_id'] = project
+                if session:
+                    owner['project'] = project
+                self.persist()
+            return project
 
     def _ensure_project(self):
         project = self.state.get('project')
@@ -451,8 +477,7 @@ class Bridge:
     def ensure_session_project(self, session_id):
         with self.session_scope(session_id):
             self.started.wait(180)
-            project = self._ensure_project()
-            return project
+            return self.owner_project('session', session_id)
 
     @contextmanager
     def chat_model_scope(self, model_id):
@@ -480,7 +505,7 @@ class Bridge:
                 with self.mutex:
                     current = (self.state.get('sessions', {}).get(session_id, {})
                                .get('files', {}).get(key))
-                if current is not row:
+                if current is not row or 'profile_columns' in row:
                     continue
                 sid = row.get('engine_id')
                 if row.get('converting'):
@@ -502,7 +527,7 @@ class Bridge:
                     if first:
                         with self.session_scope(session_id):
                             for _, row in rows:
-                                if row.get('converting'):
+                                if row.get('converting') and 'profile_columns' not in row:
                                     self.schedule(Path(row['path']), row)
                     self.persist()
             if any(row.get('replace_job') for _, row in rows):
@@ -533,10 +558,14 @@ class Bridge:
         with self._session_lock(session_id):
             with self.mutex:
                 session = self.state.get('sessions', {}).get(session_id)
-                if not session:
-                    return dict(deleted_sources=0, purged_runs=0, purged_jobs=0,
-                                purged_diagnoses=0, removed_files=0, deferred_deletes=[])
+                session = session or {}
                 files = session.setdefault('files', {})
+                for row in list(files.values()):
+                    row['cancelled'] = True
+                    candidate = row.get('pending_rebuild')
+                    if candidate:
+                        candidate['cancelled'] = True
+                        session.setdefault('retired', []).append(candidate)
                 source_ids = {r.get('engine_id') or r.get('source') for r in files.values()
                               if r.get('engine_id') or r.get('source')}
                 source_ids.update(r.get('engine_id') for r in session.setdefault('retired', [])
@@ -568,6 +597,11 @@ class Bridge:
                         self.state['retired'].append(dict(key='', db=row['db'], detached=True,
                                                           session_deleted=True))
                     deferred.append(str(path))
+            history = self.root/'history'/(session_id+'.jsonl')
+            try:
+                history.unlink(missing_ok=True)
+            except OSError:
+                deferred.append(str(history))
             export = self.root/'exports'/session_id
             try:
                 if export.exists():
@@ -717,6 +751,7 @@ class Bridge:
                 self.state.pop('rebuild', None)
                 self.persist()
                 self.available.set()
+                self.recover_admin_scopes()
                 self.started.set()
             self.worker = threading.Thread(target=self.monitor, daemon=True)
             self.worker.start()
@@ -803,6 +838,9 @@ class Bridge:
                 continue
             rows.extend((session_id, key, row)
                         for key, row in session.get('files', {}).items())
+        for scope_id, owner in self.state.get('scopes', {}).items():
+            rows.extend((scope_id, key, row) for key, row in owner['files'].items()
+                        if row.get('state') != 'paused')
         return rows
 
     def cancel_incompatible(self, jobs, *, keep=None):
@@ -844,6 +882,8 @@ class Bridge:
             with self.mutex:
                 current = (self.state.get('sessions', {}).get(session_id, {}).get('files', {}).get(key)
                            if session_id else self.state['files'].get(key))
+                if current is not row and session_id:
+                    current = self.state.get('scopes', {}).get(session_id, {}).get('files', {}).get(key)
                 if current is not row:
                     continue
                 row.update(job=job_id, ready=False, resumed=True, retries=0, starter_retries=0,
@@ -959,6 +999,8 @@ class Bridge:
         self.collect_old(detached_only=True)
 
     def line(self, row):
+        if row.get('state') == 'paused':
+            return '学习已暂停，请配置对话模型后重新构建。'
         if self.failed or row.get('error'):
             return self.failed or row['error']
         if self.state.get('rebuild') and not self.available.is_set() and not row.get('converting'):
@@ -981,16 +1023,6 @@ class Bridge:
             except ValueError:
                 return SOURCE_ERROR
 
-    def listing(self):
-        self.started.wait()
-        if self.failed:
-            return self.failed
-        with self.mutex:
-            return [dict(name=r['name'],source=r['source'],line=self.line(r),
-                         ready=bool(r['ready'] and self.available.is_set() and not self.failed),
-                         suggested_questions=r['suggested_questions'])
-                    for r in self.state['files'].values()]
-
     def add(self, path):
         self.started.wait()
         if self.failed:
@@ -1005,6 +1037,8 @@ class Bridge:
             if self.failed or self.closing.is_set():
                 return START_ERROR
             files = self.state['files']
+            key = next((k for k, r in files.items() if r.get('path') and
+                        os.path.normcase(r['path']) == key), key)
             old = files.get(key, {})
             if old and not old.get('ready') and not old.get('error'):
                 return self.line(old)
@@ -1015,6 +1049,9 @@ class Bridge:
                        chat_model_id=self.active_chat_model_id(),
                        ready=False, starter_done=False, suggested_questions=[],
                        converting=True, retries=0, starter_retries=0)
+            if self.strict_source_chat_model:
+                row.update(source_id=old.get('source_id') or old.get('source') or 'src_'+uuid4().hex[:16],
+                           created_at=time.time(), updated_at=time.time())
             files.pop(key, None)
             files[key] = row
             self.persist()
@@ -1048,31 +1085,47 @@ class Bridge:
                     return
                 tables = convert(file, sqlite, progress)
             converted=True
+            if row.get('cancelled'):
+                self._purge_version(row, True)
+                return
+            schema, total = _inspect(sqlite)
+            with self.mutex:
+                row.update(tables=schema, row_count_total=total, updated_at=time.time())
+                self.persist()
             seconds = time.perf_counter()-start
             print(f'import_s={seconds:.3f} tables={len(tables)}', file=sys.stderr)
             self.available.wait()
             if self.failed or self.closing.is_set():
                 return
-            chat_model_id = row.get('chat_model_id') or self.active_chat_model_id()
-            if self.strict_source_chat_model and not chat_model_id:
+            if row.get('cancelled'):
+                self._purge_version(row, True)
+                return
+            profile = row.get('profile_columns', True)
+            chat_model_id = (row.get('chat_model_id') or self.active_chat_model_id()) if profile else None
+            if profile and self.strict_source_chat_model and not chat_model_id:
                 raise RuntimeError('source chat model is not rebound')
             # SQLite paths are immutable. Keep a logical ID across physical versions.
-            job = self.submit_build('/sources', dict(project_id=self.state['project'],
-                kind='sqlite',name=file.name,connection={'path':str(sqlite)},
-                options={'allowlist':[],'profile_columns':True,
+            job = self.submit_build('/sources', dict(project_id=row.get('project_id') or self.state['project'],
+                kind='sqlite',name=row['name'],connection={'path':str(sqlite)},
+                options={'allowlist':[],'profile_columns':profile,
                          'chat_model_id':chat_model_id}))
             sid = job['source']['id']
             with self.mutex:
-                row.update(source=row.get('source') or sid, engine_id=sid, job=job['job_id'], total=len(tables),
+                cancelled = row.get('cancelled')
+                if not cancelled:
+                    row.update(state='learning', source=row.get('source') or sid, engine_id=sid, job=job['job_id'], total=len(tables),
                            chat_model_id=chat_model_id,
                            converting=False, progress_pct=max(row['progress_pct'],30),
                            import_seconds=seconds)
-                self.persist()
+                    self.persist()
+            if cancelled:
+                self._purge_version(dict(engine_id=sid, db=row['db']), True)
         except Exception as exc:
             print('import failed',type(exc).__name__,file=sys.stderr)
             with self.mutex:
                 if not self.closing.is_set():
-                    row.update(converting=False,error=BUILD_ERROR if converted else FILE_ERROR)
+                    row.update(converting=False,error=BUILD_ERROR if converted else FILE_ERROR,
+                               error_code='build_error' if converted else 'file_error')
                     self.persist()
         finally:
             with self.mutex:
@@ -1125,6 +1178,8 @@ class Bridge:
             if not detached_only and old.get('unlink_at',0)>time.time():
                 continue
             with self.mutex:
+                if 'key' not in old:
+                    continue
                 current=self.state['files'].get(old['key'],{})
                 if (not old.get('session_deleted') and
                         (not current.get('ready') or self.pins.get(sid) or old['db']==current.get('db'))):
@@ -1175,6 +1230,10 @@ class Bridge:
     def monitor(self):
         while not self.closing.wait(.75):
             self.collect_old()
+            # Persistent global/project source jobs have no SessionState
+            # overlay. Advance them independently so a ready source remains
+            # queryable while a blue/green candidate is built.
+            self.monitor_admin_scopes()
             with self.mutex:
                 sessions = [] if self.strict_source_chat_model else [(None, list(self.state['files'].values()))]
                 sessions.extend((sid, list(item.get('files', {}).values()))
@@ -1191,7 +1250,7 @@ class Bridge:
                     if session_id:
                         self.collect_old()
                     for row in rows:
-                        if row.get('converting') or row.get('error'):
+                        if 'profile_columns' in row or row.get('cancelled') or row.get('converting') or row.get('error'):
                             continue
                         try:
                             if not row.get('ready'):
@@ -1271,13 +1330,16 @@ class Bridge:
         print('bridge POST /sources/'+sid+'/assist/refresh',n+1,file=sys.stderr,flush=True)
 
     def refresh(self, row):
+        if row.get('state') == 'paused' or row.get('cancelled'):
+            return
         url = '/jobs/'+row['job']
         job = self.api(url+'?tail=0')
         status = job['status']
         pct = 30 + int(69*max(0,min(100,float(job.get('progress') or 0)))/100)
         update = dict(phase=job.get('phase'),progress_pct=max(row['progress_pct'],pct))
         if status=='done':
-            update.update(ready=True,progress_pct=100,timings=job.get('stage_timings'))
+            update.update(ready=True,progress_pct=100,state='ready',updated_at=time.time(),
+                          profiled=row.get('profile_columns', True),timings=job.get('stage_timings'))
         elif status in ('failed','paused','cancelled'):
             n = row['retries'] + (status!='paused')
             if status=='paused' or (n<=3 and self.api(url+'/resume-state')['resumable']):
@@ -1304,129 +1366,6 @@ class Bridge:
                 raise RuntimeError(message(job.get('failure') or job.get('error') or job['status']))
             self.closing.wait(.5)
         raise RuntimeError('Bridge stopped')
-
-    def ask(self, question, source, run_id, export_dir=None, call=None):
-        self.started.wait()
-        self.available.wait()
-        if self.failed or self.closing.is_set():
-            return dict(status=START_ERROR)
-        with self.mutex:
-            if run_id and run_id not in self.state['runs']:
-                return dict(status=CLARIFY_ERROR)
-            try:
-                row=self.select(self.state['runs'][run_id] if run_id else source)
-            except ValueError:
-                return dict(status=CLARIFY_ERROR if run_id else SOURCE_ERROR)
-            if not row.get('source') or not row['ready']:
-                return dict(data=row['name'],status=self.line(row))
-            sid=row.get('engine_id') or row['source']
-            if run_id and self.state.get('run_sources',{}).get(run_id,sid)!=sid:
-                return dict(status=CLARIFY_ERROR)
-            self.pins[sid]=self.pins.get(sid,0)+1
-        try:
-            # Some exact SQL questions finish without a vector lookup. A new
-            # query still starts the embedding worker for this active session.
-            relay = self.relay
-            if relay is not None:
-                proc = relay.query_activity(1)
-                if proc is None or proc.poll() is not None:
-                    self.http.get(relay.embed_endpoint()+'/models',
-                                  headers={'Authorization':'Bearer '+relay.embed_token},
-                                  timeout=15).raise_for_status()
-            return self.run_question(question,row,run_id,export_dir,call)
-        except Exception as exc:
-            print('run failed',type(exc).__name__,file=sys.stderr)
-            return dict(status=ASK_ERROR)
-        finally:
-            if relay is not None:
-                relay.query_activity(-1)
-            with self.mutex:
-                self.pins[sid]-=1
-
-    def run_question(self, question, row, run_id, export_dir=None, call=None):
-        if call:
-            call.update(self)
-        sid=row.get('engine_id') or row['source']
-        chat_model_id = row.get('chat_model_id')
-        if not chat_model_id and not self.strict_source_chat_model:
-            chat_model_id = self.chat_model_id
-        if self.strict_source_chat_model and not chat_model_id:
-            raise RuntimeError('source chat model is not rebound')
-        body = (dict(resume_run_id=run_id, answer={'text':question},
-                     chat_model_id=chat_model_id) if run_id else
-                dict(question=question, source_ids=[sid], project_id=self.state['project'],
-                     chat_model_id=chat_model_id))
-        try:
-            rid = self.api('/runs',body)['run_id']
-        except httpx.HTTPStatusError as exc:
-            if run_id and exc.response.status_code in (400,404,409,410):
-                return dict(status=CLARIFY_ERROR)
-            raise
-        with self.mutex:
-            self.state.setdefault('run_sources',{})[rid]=sid
-            self.state['runs'][rid] = row['source']
-            self.pending[rid]=time.monotonic()+600
-            self.persist()
-        root = '/runs/'+rid
-        if call:
-            call.update(self,run=root)
-        run = self.wait(root, ('done','suspended'))
-        output = dict(data=row['name'], source=row['source'], run_id=rid)
-        if run['status'] == 'suspended':
-            return dict(output, clarification=run['clarification'])
-        result = run['result']
-        frames = result.get('frames') or run['frames']
-        main = next((f for f in frames if f['frame_id'] == result.get('main_frame_id')),
-                    frames[-1] if frames else None)
-        output.update(answer=result['answer_markdown'], sql=None, csv=None)
-        if main:
-            output['sql'] = main.get('sql')
-            if call:
-                call.update(self)
-            task = self.api(root+'/frames/'+main['frame_id']+'/export', {})
-            url = root+'/exports/'+task['export_id']
-            if call:
-                call.update(self,export=url)
-            self.wait(url, ('success',))
-            fallback=self.root/'exports'
-            if self.strict_source_chat_model:
-                fallback /= self.state._active.get()['session_id']
-            if export_dir:
-                export_dir = checked_path('RUBIK_EXPORT_DIR', export_dir)
-            for folder in ([export_dir,fallback] if export_dir else [fallback]):
-                created=False
-                try:
-                    folder.mkdir(parents=True,exist_ok=True)
-                    # The nonce makes simultaneous same-second exports safe.
-                    # Retry a rare filesystem collision with a new nonce.
-                    for _ in range(8):
-                        path = folder / export_filename(row.get('name', '数据'))
-                        try:
-                            with path.open('xb') as out:
-                                created=True
-                                with self.http.stream('GET', self.url+url+'/download', headers=self.headers) as r:
-                                    r.raise_for_status()
-                                    for chunk in r.iter_bytes():
-                                        out.write(chunk)
-                            output['csv']=str(path)
-                            break
-                        except FileExistsError:
-                            created=False
-                            continue
-                    else:
-                        raise FileExistsError('export filename collision')
-                    if output.get('csv'):
-                        break
-                except (OSError,ValueError):
-                    if created:
-                        path.unlink(missing_ok=True)
-                    if folder==fallback:
-                        raise
-                except Exception:
-                    if created:
-                        path.unlink(missing_ok=True)
-                    raise
-        return output
 
     def switch(self,settings):
         with self.chat_gate:
@@ -1461,6 +1400,10 @@ class Bridge:
             all_rows = list(self.state['files'].values())
             for item in self.state.get('sessions', {}).values():
                 all_rows.extend(item.get('files', {}).values())
+            for item in self.state.get('scopes', {}).values():
+                all_rows.extend(item['files'].values())
+            all_rows += [r['pending_rebuild'] for r in all_rows if r.get('pending_rebuild')]
+            all_rows = [r for r in all_rows if r.get('state') != 'paused']
             if self.importing or any(not row.get('error') and
                     (not row['ready'] or (not row['starter_done'] and not
                      (switch and row.get('starter') in ('failed','none') and row.get('retry_at')

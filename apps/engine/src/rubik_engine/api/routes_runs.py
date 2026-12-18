@@ -55,6 +55,9 @@ def read_pasted_file(owner: str, identity: str, svc: Services = Depends(services
 class RunIn(BaseModel):
     project_id: str | None = None
     source_ids: Any = "all"
+    #: Host-authenticated callers may explicitly reference queryable sources
+    #: outside the session project.  The run still belongs to ``project_id``.
+    allow_cross_project_sources: bool = False
     chat_model_id: str | None = None
     question: str | None = None
     pasted_blocks: list[dict[str, str]] = []

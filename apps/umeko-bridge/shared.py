@@ -15,7 +15,7 @@ import time
 
 import httpx
 from relay import bind,bypass,validate_url
-from typing import Annotated
+from typing import Annotated, Literal
 from filelock import FileLock
 
 from rubik import Bridge, BUSY, WAITING, START_ERROR, choose_port, save
@@ -185,9 +185,9 @@ def tools(dispatch):
         return await dispatch(ctx,'add_data_file',dict(path=path))
 
     @mcp.tool()
-    async def data_status(ctx: Context, source: str | None = None) -> Annotated[CallToolResult,Status]:
+    async def data_status(ctx: Context, source: str | None = None, scope: Literal['session','project','global'] | None = None) -> Annotated[CallToolResult,Status]:
         """返回学习进度，默认最近添加的数据。"""
-        return await dispatch(ctx,'data_status',dict(source=source))
+        return await dispatch(ctx,'data_status',dict(source=source,scope=scope))
 
     @mcp.tool()
     async def list_data(ctx: Context) -> list[dict] | str:
@@ -195,9 +195,9 @@ def tools(dispatch):
         return await dispatch(ctx,'list_data',{})
 
     @mcp.tool()
-    async def ask(question: str, ctx: Context, source: str | None = None, run_id: str | None = None) -> dict:
+    async def ask(question: str, ctx: Context, source: str | None = None, run_id: str | None = None, scope: Literal['session','project','global'] | None = None) -> dict:
         """提问，或用 run_id 回答澄清问题。返回所用文件、答案、SQL 和完整 CSV 路径。"""
-        return await dispatch(ctx,'ask',dict(question=question,source=source,run_id=run_id))
+        return await dispatch(ctx,'ask',dict(question=question,source=source,run_id=run_id,scope=scope))
     return mcp
 
 
@@ -273,6 +273,33 @@ async def proxy(ctx,name,args):
                     await http.post(address(info)+'/cancel/'+call_id,headers=headers(info))
 
 
+MISSING = object()
+
+
+def validate_owner(kind, owner):
+    if not isinstance(owner, str) or not re.fullmatch(r'(?:global|[0-9a-f]{12,32})', owner):
+        raise ValueError('invalid owner')
+    if (kind == 'global') != (owner == 'global'):
+        raise ValueError('invalid kind')
+
+
+def admin_chat(headers, body):
+    fields = ['X-Rubik-' + key for key in CHAT]
+    if any(field in headers for field in fields):
+        settings = tuple(base64.b64decode(headers.get(field, ''), validate=True).decode()
+                         for field in fields)
+    elif 'chat' in body:
+        if not isinstance(body['chat'], dict):
+            raise ValueError('invalid chat')
+        settings = tuple(body['chat'].get(key.lower()) for key in CHAT)
+    else:
+        return None
+    if not all(isinstance(value, str) and value.strip() for value in settings):
+        raise ValueError('incomplete chat settings')
+    validate_url(settings[0])
+    return settings
+
+
 class Service:
     def __init__(self, *, host_managed=False, admin_token=None):
         self.requests=0
@@ -287,6 +314,7 @@ class Service:
         self.last=time.monotonic()
         self.host_managed=host_managed
         self.admin_token=admin_token
+        self.registration_lock=threading.RLock()
         self.session_tokens={}
         self.session_exports={}
         self.call_sessions={}
@@ -297,11 +325,12 @@ class Service:
 
     def ensure_bridge(self):
         """Create the bridge for admin and pending-delete work before chat arrives."""
-        if self.bridge is None:
-            self.bridge=Bridge(None)
-            if not self.bridge.failed:
-                self.bridge.begin()
-        return self.bridge
+        with self.registration_lock:
+            if self.bridge is None:
+                self.bridge=Bridge(None)
+                if not self.bridge.failed:
+                    self.bridge.begin()
+            return self.bridge
 
     def session_for_token(self, token):
         if not self.host_managed or not token:
@@ -309,49 +338,132 @@ class Service:
         sid=self.session_tokens.get(token)
         return None if sid in self.blocked_sessions else sid
 
-    def register_session(self, session_id, token, export_dir=None):
-        if not re.fullmatch(r'[0-9a-f]{12,32}',session_id or ''):
-            raise ValueError('invalid session_id')
-        if not isinstance(token,str) or len(token)<16:
-            raise ValueError('invalid token')
-        if self.admin_token and secrets.compare_digest(token.encode(),self.admin_token.encode()):
-            raise ValueError('admin token cannot be a session token')
-        owner=self.session_tokens.get(token)
-        if owner is not None and owner!=session_id:
-            raise ValueError('token already registered')
-        bridge=self.ensure_bridge()
-        if bridge is None or bridge.failed:
-            raise RuntimeError('bridge unavailable')
-        if not bridge.started.wait(180):
-            raise RuntimeError('bridge startup timeout')
-        register=getattr(bridge,'register_session',None)
-        if register is None:
-            raise RuntimeError('shared session registration unavailable')
-        result=register(session_id, export_dir=export_dir) or {}
-        with bridge.mutex:
-            sessions=bridge.state.setdefault('sessions',{})
-            item=sessions.setdefault(session_id,{})
-            if result.get('project_id') and not item.get('project_id'):
-                item['project_id']=result['project_id']
-            item.setdefault('project_id',item.get('project_id'))
-            item.setdefault('files',{})
-            item.setdefault('runs',{})
-            item.setdefault('run_sources',{})
-            item.setdefault('retired',[])
-            item.setdefault('session_deleted',False)
-            if export_dir:
-                if not isinstance(export_dir,str) or not os.path.isabs(export_dir):
-                    raise ValueError('export_dir must be absolute')
-                export_dir=str(Path(export_dir).resolve())
-                self.session_exports[session_id]=export_dir
-            else:
-                self.session_exports.pop(session_id,None)
-            for old,sid in list(self.session_tokens.items()):
-                if sid==session_id:
-                    self.session_tokens.pop(old,None)
-            self.session_tokens[token]=session_id
-            bridge.persist()
-            return dict(result,session_id=session_id,project_id=item.get('project_id'))
+    def register_session(self, session_id, token=None, export_dir=MISSING, read_scopes=MISSING):
+        validate_owner('session', session_id)
+        if read_scopes is not MISSING:
+            if not isinstance(read_scopes, list):
+                raise ValueError('invalid read_scopes')
+            unique = {}
+            for item in read_scopes:
+                if not isinstance(item, dict) or item.get('kind') not in ('global', 'project'):
+                    raise ValueError('invalid scope')
+                validate_owner(item['kind'], item.get('id'))
+                unique[item['id']] = dict(id=item['id'], kind=item['kind'])
+            if len(unique) > 8:
+                raise ValueError('too many scopes')
+            read_scopes = list(unique.values())
+        if export_dir is not MISSING and export_dir not in ('', None):
+            if not isinstance(export_dir, str) or not os.path.isabs(export_dir):
+                raise ValueError('export_dir must be absolute')
+            path = checked_path('RUBIK_EXPORT_DIR', export_dir)
+            if not path:
+                raise ValueError('invalid export_dir')
+            export_dir = str(path)
+        with self.registration_lock:
+            if token is None:
+                token = next((t for t, sid in self.session_tokens.items() if sid == session_id), None)
+            if not isinstance(token, str) or len(token) < 16:
+                raise ValueError('invalid token')
+            if self.admin_token and secrets.compare_digest(token.encode(), self.admin_token.encode()):
+                raise ValueError('reserved token')
+            if self.session_tokens.get(token, session_id) != session_id:
+                raise ValueError('token already registered')
+            bridge = self.ensure_bridge()
+            if bridge.failed:
+                raise RuntimeError('bridge unavailable')
+            with bridge.mutex:
+                if session_id in bridge.deleting_sessions or session_id in self.blocked_sessions:
+                    raise ValueError('deleting session')
+                item = bridge.register_session(session_id)
+                if read_scopes is not MISSING:
+                    item['read_scopes'] = read_scopes
+                item.setdefault('read_scopes', [])
+                if export_dir is not MISSING:
+                    item['export_dir'] = export_dir or None
+                bridge.persist()
+                if item.get('export_dir'):
+                    self.session_exports[session_id] = item['export_dir']
+                else:
+                    self.session_exports.pop(session_id, None)
+                self.revoke_session_token(session_id)
+                self.session_tokens[token] = session_id
+                return dict(session_id=session_id, project_id=item.get('project_id'),
+                            read_scopes=item['read_scopes'])
+
+    def admin_request(self, root, request, body):
+        from scope_admin import read_sources, AdminError
+        path = request.url.path
+        method = request.method
+        params = request.query_params
+        if path == '/admin/sessions' and method == 'POST':
+            return self.register_session(body.get('session_id'), body.get('token'),
+                                         body.get('export_dir', MISSING),
+                                         body.get('read_scopes', MISSING)), 200
+
+        match = re.fullmatch(r'/admin/(sessions|scopes)/([^/]+)/(history|sources)(?:/([^/]+)(?:/(schema|rebuild))?)?', path)
+        if not match:
+            raise ValueError('invalid route')
+        group, owner, resource, source, operation = match.groups()
+        kind = 'session' if group == 'sessions' else ('global' if owner == 'global' else 'project')
+        validate_owner(kind, owner)
+        if resource == 'history':
+            if kind != 'session' or method != 'GET' or source:
+                raise ValueError('invalid history route')
+            limit, offset = params.get('limit', '50'), params.get('offset', '0')
+            if not re.fullmatch('[0-9]+', limit) or not re.fullmatch('[0-9]+', offset):
+                raise ValueError('invalid pagination')
+            limit, offset = int(limit), int(offset)
+            if not 1 <= limit <= 500:
+                raise ValueError('invalid limit')
+            file = root/'history'/(owner+'.jsonl')
+            lock = self.bridge._session_lock(owner) if self.bridge else nullcontext()
+            with lock:
+                try:
+                    lines = file.read_text('utf8').splitlines()[::-1]
+                except FileNotFoundError:
+                    lines = []
+            return dict(session_id=owner, total=len(lines),
+                        items=[json.loads(line) for line in lines[offset:offset+limit]]), 200
+
+        if method == 'GET' and (not source or operation == 'schema'):
+            bridge = self.bridge
+            if bridge:
+                with bridge.mutex:
+                    return read_sources(root, bridge.state, kind, owner, source), 200
+            file = root/'bridge.json'
+            state = json.loads(file.read_text('utf8')) if file.exists() else {}
+            return read_sources(root, state, kind, owner, source), 200
+
+        if body.get('kind', kind) != kind:
+            raise ValueError('invalid kind')
+        force = params.get('force', 'false')
+        if force not in ('true', 'false'):
+            raise ValueError('invalid force')
+        settings = None
+        if method == 'POST' and (not source or operation == 'rebuild'):
+            action = operation or 'add'
+            settings = admin_chat(request.headers, body)
+            if 'name' in body and (not isinstance(body['name'], str) or not body['name'].strip()):
+                raise ValueError('invalid name')
+            if not source or 'path' in body:
+                if not isinstance(body.get('path'), str):
+                    raise ValueError('invalid path')
+                file = Path(body['path'])
+                if file.suffix.lower() not in ('.csv', '.xlsx', '.xls') or not file.is_file():
+                    raise ValueError('invalid file')
+            body = {k: body[k] for k in ('name', 'path') if k in body}
+        elif method == 'DELETE' and source and not operation:
+            action = 'delete'
+        else:
+            raise ValueError('invalid operation')
+        bridge = self.ensure_bridge()
+        if kind == 'session' and owner not in bridge.state['sessions']:
+            raise AdminError(404, {'error': 'unknown_session'})
+        if not bridge.started.wait(180) or bridge.failed:
+            raise RuntimeError('engine unavailable')
+        model = bridge.ensure_chat_model(settings) if settings else None
+        result = bridge.admin_source(kind, owner, source, action, body, model, force == 'true')
+        return result, 200 if action == 'delete' else 202
 
     def revoke_session_token(self, session_id):
         for token,sid in list(self.session_tokens.items()):
@@ -403,15 +515,7 @@ class Service:
                     ensure=getattr(b,'ensure_chat_model',None)
                     model_id=ensure(settings) if ensure else None
                     if session_id:
-                        try:
-                            b.state['project']
-                        except KeyError:
-                            project=b.api('/projects', {'name':'Session-'+session_id})['id']
-                            b.state['project']=project
-                            session=b.state.get('sessions',{}).get(session_id)
-                            if session is not None:
-                                session['project_id']=project
-                            b.persist()
+                        b.owner_project('session', session_id)
                     return model_id
             model_id=await asyncio.to_thread(bind_session)
             self.model_ids[settings]=model_id
@@ -533,14 +637,7 @@ class Service:
                 requested=''
             fallback=Path(resolve_homes().root)/'exports'/session_id if session_id else Path(resolve_homes().root)/'exports'
             allowed=self.session_exports.get(session_id) if session_id else None
-            if allowed and requested:
-                try:
-                    same=os.path.normcase(str(Path(requested).resolve()))==os.path.normcase(allowed)
-                except (OSError,RuntimeError,ValueError):
-                    same=False
-            else:
-                same=False
-            args.update(call=call,export_dir=(allowed if same else str(fallback)) if session_id else requested)
+            args.update(call=call,export_dir=(allowed or str(fallback)) if session_id else requested)
         if ident in self.calls:
             return error(name)
         task=asyncio.create_task(self.perform(settings,name,args,admitted,session_id))
@@ -674,6 +771,7 @@ async def daemon(host_managed=False):
                     engine_health={}
             response=JSONResponse(dict(pid=info['pid'],started=info['started'],exiting=exiting,
                 shared=host_managed,
+                capabilities=['scopes_v3','schema_v1','lazy_stdio','history_v1'],
                 max_home_length=MAX_HOME_LENGTH,max_hb_home_length=MAX_HB_HOME_LENGTH,
                 code_page=code_page(),endpoint_checks=getattr(service.bridge,"endpoint_checks",0),
                 embed_running=bool(getattr(getattr(bridge,'relay',None),'embed_proc',None)
@@ -686,20 +784,10 @@ async def daemon(host_managed=False):
             else:
                 service.retiring=True
                 response=JSONResponse({},200 if host_managed else 202)
-        elif request.url.path=='/admin/sessions' and request.method=='POST':
-            if not host_managed or not admin:
-                response=JSONResponse({},403 if authenticated else 401)
-            else:
-                try:
-                    body=await request.json()
-                    result=await asyncio.to_thread(service.register_session,
-                        body.get('session_id'),body.get('token'),body.get('export_dir'))
-                    response=JSONResponse(result,200)
-                except (ValueError,TypeError,AttributeError):
-                    response=JSONResponse({},400)
-                except Exception:
-                    response=JSONResponse({},503)
-        elif request.url.path.startswith('/admin/sessions/') and request.method=='DELETE':
+        elif request.url.path.startswith('/admin/') and not admin:
+            response=JSONResponse({},403)
+        elif (request.method=='DELETE' and
+              re.fullmatch(r'/admin/sessions/[^/]+(?:/token)?', request.url.path)):
             if not host_managed or not admin:
                 response=JSONResponse({},403 if authenticated else 401)
             else:
@@ -725,6 +813,24 @@ async def daemon(host_managed=False):
                               getattr(getattr(exc, 'response', None), 'status_code', None),
                               file=sys.stderr, flush=True)
                         response=JSONResponse({},500)
+        elif request.url.path.startswith('/admin/'):
+            from scope_admin import AdminError
+            try:
+                raw = await request.body() if request.method == 'POST' else b''
+                body = json.loads(raw) if raw else {}
+                if not isinstance(body, dict):
+                    raise ValueError('invalid body')
+                payload, status = await asyncio.to_thread(service.admin_request, root, request, body)
+                response = JSONResponse(payload, status)
+            except AdminError as exc:
+                response = JSONResponse(exc.payload, exc.status)
+            except (ValueError, TypeError, httpx.InvalidURL):
+                response = JSONResponse({}, 400)
+            except httpx.HTTPStatusError as exc:
+                response = JSONResponse({}, exc.response.status_code)
+            except Exception as exc:
+                print('admin operation failed', type(exc).__name__, file=sys.stderr, flush=True)
+                response = JSONResponse({}, 503)
         elif request.url.path.startswith('/cancel/') and request.method=='POST':
             ident=request.url.path.split('/')[-1]
             owner=service.call_sessions.get(ident) if hasattr(service,'call_sessions') else None

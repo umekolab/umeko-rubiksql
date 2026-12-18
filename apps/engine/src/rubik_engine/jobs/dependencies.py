@@ -28,13 +28,15 @@ def assert_embedding_deletable(db, model_id: str) -> None:
             _refuse(job, "检索模型")
 
 
-def assert_source_deletable(db, source_id: str, *, has_knowledge: bool) -> None:
+def assert_source_deletable(db, source_id: str, *, has_knowledge: bool, purge: bool = False) -> None:
     """Use the rebuild's frozen list; before capture it selects current knowledge."""
     for job in _dependent_jobs(db):
         if job["kind"] in ("source_build", "public_knowledge"):
-            if job["target_id"] == source_id:
+            if not purge and job["target_id"] == source_id:
                 _refuse(job, "数据源")
         elif job["kind"] == "embedding_rebuild":
             sources = BuildCheckpoint(db, job["id"], "rebuild").get("sources")
             if (sources is None and has_knowledge) or (sources is not None and any(source["id"] == source_id for source in sources)):
+                if purge:
+                    raise Conflict("检索模型整体重建正在使用该数据源", code="source_in_use")
                 _refuse(job, "数据源")

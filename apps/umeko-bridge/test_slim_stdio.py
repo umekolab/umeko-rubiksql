@@ -1,5 +1,6 @@
 """Protocol tests for the standard-library host-managed stdio adapter."""
 
+import asyncio
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -161,6 +162,116 @@ class SlimStdioTests(unittest.TestCase):
             json.dumps({"port": self.server.server_port, "pid": os.getpid(),
                         "started": 1, "shared": True}), encoding="utf-8"
         )
+
+    def test_lazy_handshake_does_not_read_descriptor_or_open_socket(self):
+        """Lazy discovery methods stay SDK-free and entirely local."""
+        script = r'''
+import asyncio, json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["PYTHONPATH"])
+import slim_stdio
+slim_stdio._descriptor = lambda root: (_ for _ in ()).throw(AssertionError("descriptor read"))
+slim_stdio.http.client.HTTPConnection = lambda *a, **k: (_ for _ in ()).throw(AssertionError("socket opened"))
+adapter = slim_stdio.Adapter(Path(os.environ["RUBIK_HOME"]) / "missing")
+adapter.handle({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{}})
+adapter.handle({"jsonrpc":"2.0", "method":"notifications/initialized"})
+adapter.handle({"jsonrpc":"2.0", "id":2, "method":"ping", "params":{}})
+adapter.handle({"jsonrpc":"2.0", "id":3, "method":"tools/list", "params":{}})
+'''
+        env = self.env()
+        env.update(RUBIK_LAZY_DAEMON="1", RUBIK_HOME=str(self.root / "missing"),
+                   PYTHONPATH=str(Path(__file__).parent))
+        result = subprocess.run([sys.executable, "-c", script], env=env,
+                                capture_output=True, text=True,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        messages = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        self.assertEqual({item["id"] for item in messages}, {1, 2, 3})
+        self.assertEqual(len(next(item for item in messages if item["id"] == 3)["result"]["tools"]), 4)
+
+    def test_lazy_tools_call_cancellation_during_delayed_discovery_is_clean(self):
+        """Cancellation while waiting for a cold daemon never emits a retry error."""
+        command = [sys.executable, str(Path(__file__).with_name("slim_stdio.py"))]
+        env = self.env()
+        env.update(RUBIK_LAZY_DAEMON="1", RUBIK_HOME=str(self.root / "missing"))
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, env=env,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 20,
+                                        "method": "tools/call", "params": {}}) + "\n")
+        process.stdin.flush()
+        time.sleep(.35)
+        process.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                        "params": {"requestId": 20}}) + "\n")
+        process.stdin.close()
+        process.wait(5)
+        if process.poll() is None:
+            process.kill()
+        output = process.stdout.read()
+        stderr = process.stderr.read()
+        process.stdout.close()
+        process.stderr.close()
+        self.assertEqual(process.returncode, 0, stderr)
+        messages = [json.loads(line) for line in output.splitlines() if line.strip()]
+        self.assertFalse(any(item.get("id") == 20 for item in messages))
+
+    def test_lazy_first_tool_call_survives_four_second_cold_start(self):
+        """service.json exists before the host has registered this token."""
+        _Handler.mode = "unauthorized"
+        command = [sys.executable, str(Path(__file__).with_name("slim_stdio.py"))]
+        env = self.env()
+        env.update(RUBIK_LAZY_DAEMON="1")
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, env=env,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        started = time.monotonic()
+        timer = threading.Timer(4.1, setattr, args=(_Handler, "mode", "normal"))
+        timer.start()
+        try:
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 21,
+                                            "method": "tools/call", "params": {}}) + "\n")
+            process.stdin.flush()
+            self.assertTrue(_Handler.post_seen.wait(10))
+            # The request is acknowledged by the handler before the adapter
+            # has necessarily drained the SSE response.  Let that response
+            # reach stdout before EOF triggers the adapter's cleanup path.
+            time.sleep(.25)
+            process.stdin.close()
+            process.wait(5)
+        finally:
+            timer.cancel()
+            if process.poll() is None:
+                process.kill()
+        elapsed = time.monotonic() - started
+        output = process.stdout.read()
+        stderr = process.stderr.read()
+        process.stdout.close()
+        process.stderr.close()
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertGreaterEqual(elapsed, 4.0)
+        messages = [json.loads(line) for line in output.splitlines() if line.strip()]
+        self.assertTrue(any(item.get("id") == 21 and "result" in item for item in messages))
+        self.assertTrue(any(item[0] == "GET" and item[1] == "/health?live=1"
+                             for item in _Handler.requests))
+
+    def test_lazy_static_tool_schemas_match_live_server(self):
+        """The local list is kept in lockstep with the SDK-generated inventory."""
+        import slim_stdio
+        import shared
+
+        async def inventory():
+            return await shared.tools(lambda *args: None).list_tools()
+
+        live = asyncio.run(inventory())
+        self.assertEqual([item["name"] for item in slim_stdio._TOOL_SCHEMAS],
+                         [item.name for item in live])
+        for static, dynamic in zip(slim_stdio._TOOL_SCHEMAS, live):
+            self.assertTrue(static["description"])
+            self.assertEqual(static["inputSchema"], dynamic.input_schema)
+            if dynamic.output_schema is None:
+                self.assertNotIn("outputSchema", static)
+            else:
+                self.assertEqual(static["outputSchema"], dynamic.output_schema)
 
     def test_json_and_sse_forwarding_with_headers(self):
         result, _ = self.run_adapter([

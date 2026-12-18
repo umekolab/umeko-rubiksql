@@ -896,23 +896,84 @@ class CatalogService:
             "uploads": self._deletion_uploads(source_id),
         }
 
-    def delete_source(self, source_id: str, *, in_use: bool) -> None:
-        """删除记录、所有知识版本和独占上传件；构建或提问仍在使用时拒绝。"""
+    def delete_source(self, source_id: str, *, in_use: bool, purge: bool = False, force: bool = False) -> dict[str, Any] | None:
+        """删除数据源。
+
+        ``purge`` is the additive admin path.  The default retains the legacy
+        ``204`` behaviour and its existing build/dependency checks.
+        """
         src = self.get_source(source_id)
-        if in_use:
+        if purge:
+            from ..jobs.dependencies import assert_source_deletable
+            assert_source_deletable(self.db, source_id, has_knowledge=src["active_version"] is not None, purge=True)
+        if in_use and not (purge and force):
             raise Conflict("有进行中的提问正在使用这个数据源，请稍后再试", code="source_in_use")
-        if src["last_job"] and src["last_job"]["status"] in ("queued", "running", "pausing", "paused"):
+        if not purge and src["last_job"] and src["last_job"]["status"] in ("queued", "running", "pausing", "paused"):
             reason = "有暂停中的构建：请先继续或取消，再删除" if src["last_job"]["status"] == "paused" else "正在构建，请等待完成或取消"
             raise Conflict(reason, code="source_building")
         own_uploads = self._source_upload_ids(self._row(source_id))
         shared_uploads: set[str] = set()
         for row in self.db.query("SELECT * FROM sources WHERE id != ?", (source_id,)):
             shared_uploads.update(self._source_upload_ids(row))
-        with self.db.tx() as cur:
-            from ..jobs.dependencies import assert_source_deletable
-            assert_source_deletable(self.db, source_id, has_knowledge=src["active_version"] is not None)
-            cur.execute("DELETE FROM knowledge_versions WHERE source_id = ?", (source_id,))
-            cur.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+        if not purge:
+            with self.db.tx() as cur:
+                from ..jobs.dependencies import assert_source_deletable
+                assert_source_deletable(self.db, source_id, has_knowledge=src["active_version"] is not None)
+                cur.execute("DELETE FROM knowledge_versions WHERE source_id = ?", (source_id,))
+                cur.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+        else:
+            # Gather every dependent identity before deleting the parent.  The
+            # live schema varies across upgraded installations, so each table
+            # is guarded by PRAGMA metadata.
+            tables = {r["name"] for r in self.db.query("SELECT name FROM sqlite_master WHERE type='table'")}
+            columns = {table: {r["name"] for r in self.db.query(f"PRAGMA table_info({table})")} for table in tables}
+            jobs = {r["id"] for r in self.db.query("SELECT id FROM jobs WHERE target_id=?", (source_id,))} if "jobs" in tables else set()
+            admin_ids = {r["id"] for r in self.db.query("SELECT id FROM admin_diagnoses WHERE source_id=?", (source_id,))} if "source_id" in columns.get("admin_diagnoses", set()) else set()
+            deleted_jobs = len(jobs)
+            removed_files = 0
+            deferred_deletes: list[str] = []
+            with self.db.tx() as cur:
+                owners = tuple(admin_ids | jobs)
+                if owners:
+                    marks = ",".join("?" * len(owners))
+                    for table, col in (("request_baseline_history", "owner"), ("diagnosis_agent_items", "conversation_id")):
+                        if col in columns.get(table, set()):
+                            cur.execute(f"DELETE FROM {table} WHERE {col} IN ({marks})", owners)
+                if admin_ids:
+                    marks = ",".join("?" * len(admin_ids))
+                    for table, col in (("admin_diagnosis_model_requests", "diagnosis_id"), ("admin_diagnosis_exchanges", "diagnosis_id")):
+                        if table in tables and col in columns.get(table, set()):
+                            cur.execute(f"DELETE FROM {table} WHERE {col} IN ({marks})", tuple(admin_ids))
+                if jobs:
+                    marks = ",".join("?" * len(jobs))
+                    for table in ("job_events", "job_checkpoints"):
+                        if table in tables and "job_id" in columns.get(table, set()):
+                            cur.execute(f"DELETE FROM {table} WHERE job_id IN ({marks})", tuple(jobs))
+                    cur.execute(f"DELETE FROM jobs WHERE id IN ({marks})", tuple(jobs))
+                marks = "?"
+                for table in ("knowledge_versions", "public_knowledge_entries", "public_knowledge_changes", "public_knowledge_receipts"):
+                    if table in tables and "source_id" in columns.get(table, set()):
+                        cur.execute(f"DELETE FROM {table} WHERE source_id={marks}", (source_id,))
+                if "admin_diagnoses" in tables and "source_id" in columns.get("admin_diagnoses", set()):
+                    cur.execute("DELETE FROM admin_diagnoses WHERE source_id=?", (source_id,))
+                cur.execute("DELETE FROM sources WHERE id=?", (source_id,))
+            self.workspaces.drop(source_id)
+            self.knowledge_state.forget(source_id)
+            path = self.settings.knowledge_dir / source_id
+            if path.exists():
+                try:
+                    shutil.rmtree(path)
+                    removed_files += 1
+                except OSError:
+                    deferred_deletes.append(str(path))
+            CONNECTORS[src["kind"]].forget_source(source_id)
+            with self._link_lock:
+                self._link.pop(source_id, None)
+                self._link_written_ok.pop(source_id, None)
+            for upload_id in own_uploads - shared_uploads:
+                self.uploads.discard(upload_id)
+            return {"deleted_source_id": source_id, "purged_jobs": deleted_jobs,
+                    "removed_files": removed_files, "deferred_deletes": deferred_deletes}
         self.workspaces.drop(source_id)
         self.knowledge_state.forget(source_id)
         shutil.rmtree(self.settings.knowledge_dir / source_id, ignore_errors=True)
