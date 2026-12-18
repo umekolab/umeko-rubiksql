@@ -51,7 +51,7 @@ def launch(role,homes):
     env=bypass(homes.child_env())
     flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
     if role=='daemon' and os.name=='nt':
-        flags |= 0x00000008 | subprocess.CREATE_NEW_PROCESS_GROUP  # DETACHED_PROCESS
+        flags |= subprocess.CREATE_NEW_PROCESS_GROUP
     proc=subprocess.Popen(cmd+[role,str(homes.root)],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL,close_fds=True,creationflags=flags,
                           start_new_session=os.name!='nt' and role=='daemon')
@@ -288,7 +288,7 @@ def admin_chat(headers, body):
     if any(field in headers for field in fields):
         settings = tuple(base64.b64decode(headers.get(field, ''), validate=True).decode()
                          for field in fields)
-    elif 'chat' in body:
+    elif body.get('chat') is not None:
         if not isinstance(body['chat'], dict):
             raise ValueError('invalid chat')
         settings = tuple(body['chat'].get(key.lower()) for key in CHAT)
@@ -298,6 +298,17 @@ def admin_chat(headers, body):
         raise ValueError('incomplete chat settings')
     validate_url(settings[0])
     return settings
+
+
+def admin_engine_error(response):
+    """Retain structured engine errors without forwarding raw non-JSON bodies."""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and body.get('error'):
+        return body
+    return {'error': 'engine_error'}
 
 
 class Service:
@@ -419,11 +430,21 @@ class Service:
             lock = self.bridge._session_lock(owner) if self.bridge else nullcontext()
             with lock:
                 try:
-                    lines = file.read_text('utf8').splitlines()[::-1]
+                    lines = file.read_bytes().splitlines()
                 except FileNotFoundError:
                     lines = []
-            return dict(session_id=owner, total=len(lines),
-                        items=[json.loads(line) for line in lines[offset:offset+limit]]), 200
+            records = []
+            for line in reversed(lines):
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line.decode('utf8'))
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(record, dict):
+                    records.append(record)
+            return dict(session_id=owner, total=len(records),
+                        items=records[offset:offset+limit]), 200
 
         if method == 'GET' and (not source or operation == 'schema'):
             bridge = self.bridge
@@ -434,6 +455,8 @@ class Service:
             state = json.loads(file.read_text('utf8')) if file.exists() else {}
             return read_sources(root, state, kind, owner, source), 200
 
+        # Optional JSON nulls have omission semantics on source routes only.
+        body = {key: value for key, value in body.items() if value is not None}
         if body.get('kind', kind) != kind:
             raise ValueError('invalid kind')
         force = params.get('force', 'false')
@@ -827,7 +850,7 @@ async def daemon(host_managed=False):
             except (ValueError, TypeError, httpx.InvalidURL):
                 response = JSONResponse({}, 400)
             except httpx.HTTPStatusError as exc:
-                response = JSONResponse({}, exc.response.status_code)
+                response = JSONResponse(admin_engine_error(exc.response), exc.response.status_code)
             except Exception as exc:
                 print('admin operation failed', type(exc).__name__, file=sys.stderr, flush=True)
                 response = JSONResponse({}, 503)

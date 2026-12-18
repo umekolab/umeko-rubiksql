@@ -71,7 +71,7 @@ def read_sources(root,state,kind,owner_id,source_id=None):
     group = "sessions" if kind == "session" else "scopes"
     files = state.get(group, {}).get(owner_id, {}).get("files", {})
     if source_id is not None:
-        row=next((r for r in files.values() if r.get("source_id",r.get("source"))==source_id),None)
+        row=next((r for r in files.values() if (r.get("source_id") or r.get("source")) == source_id),None)
         if row is None: raise AdminError(404,{"error":"source_not_found"})
         tables=row.get("tables")
         if not tables:

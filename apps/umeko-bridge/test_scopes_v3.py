@@ -154,6 +154,91 @@ class Group1AuthAndValidation(BridgeCase):
                                      [{"id": "global", "kind": "project"}])
 
 
+    def test_registration_before_engine_start(self):
+        service = Service(host_managed=True, admin_token=ADMIN)
+        service.bridge = self.bridge
+        self.bridge.started.clear()
+        with patch.object(self.bridge.started, "wait", side_effect=AssertionError("blocked")):
+            result, code = service.admin_request(self.home, request("/admin/sessions", "POST"),
+                                                 dict(session_id=SESSION_A, token=TOKEN_A))
+        self.assertEqual(code, 200)
+        self.assertFalse(self.bridge.started.is_set())
+        self.assertIsNone(result["project_id"])
+        self.assertEqual(service.session_for_token(TOKEN_A), SESSION_A)
+        self.assertFalse(self.engine.calls)
+
+    def test_admin_nulls_and_error_details(self):
+        import httpx
+        from shared import admin_engine_error
+        service = Service(host_managed=True)
+        service.bridge = self.bridge
+        base = "/admin/scopes/global/sources"
+        body = dict(kind=None, chat=None, name=None, path=None)
+        with patch.object(self.bridge, "admin_source", return_value={}) as submit:
+            _, code = service.admin_request(self.home, request(base+"/old/rebuild", "POST"), body)
+            self.assertEqual(code, 202)
+            submit.assert_called_once_with("global", "global", "old", "rebuild", {}, None, False)
+            for invalid in (body, dict(body, chat={}), dict(body, kind=False), dict(body, name=0)):
+                with self.assertRaises(ValueError):
+                    service.admin_request(self.home, request(base, "POST"), invalid)
+        payload = {"error": {"code": "source_in_use", "detail": {"active_asks": 1}}}
+        self.assertEqual(admin_engine_error(httpx.Response(409, json=payload)), payload)
+        self.assertEqual(admin_engine_error(httpx.Response(503, text="invalid")), {"error":"engine_error"})
+
+    def test_corrupt_history_paginates_valid_records(self):
+        path = self.home/"history"/(SESSION_A+".jsonl")
+        path.parent.mkdir()
+        path.write_bytes(b'{"n":1}\n\n{"broken":\n{"n":2}\n\xff')
+        service = Service(host_managed=True)
+        result, code = service.admin_request(self.home, request(
+            "/admin/sessions/"+SESSION_A+"/history", query="offset=1&limit=1"), {})
+        self.assertEqual((code, result["total"], result["items"]), (200, 2, [{"n":1}]))
+
+    def test_refresh_cancellation_and_failure(self):
+        for phase in ("resume-state", "resume"):
+            row = dict(job="j", retries=0, progress_pct=30)
+            calls = []
+            def api(path, *args):
+                calls.append(path)
+                if path.endswith("/"+phase):
+                    row["cancelled"] = True
+                return dict(status="failed", resumable=True)
+            self.bridge.api = api
+            self.bridge.refresh(row)
+            self.assertEqual(calls[-1], "/jobs/j/"+phase)
+            self.assertNotIn("resumed", row)
+            self.assertNotIn("phase", row)
+        row = dict(job="j", retries=3, progress_pct=30)
+        self.bridge.refresh(row)
+        self.assertEqual(row["error_code"], "build_error")
+
+    def test_legacy_schema_and_retired_assist(self):
+        row = dict(source_id=None, source="old", tables=[{"name":"t"}], ready=True, starter_done=True)
+        self.bridge.state["scopes"] = {"global": dict(files={"old":row}, retired=[dict(engine_id="prev")])}
+        schema = read_sources(self.home, self.bridge.state, "global", "global", "old")
+        self.assertEqual(schema["tables"], row["tables"])
+        with patch.object(self.bridge, "api", return_value={"assist":{"generation":{"status":"running"}}}) as api:
+            self.assertTrue(self.bridge.background())
+            api.assert_called_once_with("/sources/prev")
+
+    @unittest.skipUnless(os.name == "nt", "Windows flags")
+    def test_headless_daemon_and_build(self):
+        import shared, subprocess
+        from rubik_engine.knowledge import generation
+        with patch.object(subprocess, "Popen") as spawn:
+            shared.launch("daemon", self.bridge.homes)
+            self.assertEqual(spawn.call_args.kwargs["creationflags"],
+                             subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
+        with patch.object(subprocess, "run") as run:
+            with patch.object(sys, "frozen", True, create=True):
+                generation.engine_build.__wrapped__()
+            run.assert_not_called()
+            run.return_value.returncode = 0
+            run.return_value.stdout = "build"
+            self.assertEqual(generation.engine_build.__wrapped__(), "build")
+            self.assertEqual(run.call_args.kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+
+
 class Group2AdminCrud(BridgeCase):
     def setUp(self):
         super().setUp()

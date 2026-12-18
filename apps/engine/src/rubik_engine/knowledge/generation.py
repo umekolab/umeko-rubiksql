@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
+import sys
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -51,9 +53,14 @@ def effective_generation(meta: KnowledgeMeta) -> int:
 @lru_cache(maxsize=1)
 def engine_build() -> str:
     """当前引擎的构建号：在 git 检出里跑就是提交号；否则是两个包源码的指纹。进程内只算一次。"""
+    if getattr(sys, "frozen", False):
+        version = Path(__file__).resolve().parents[1] / ".build_version"
+        return version.read_text("ascii").strip() if version.is_file() else "frozen"
     src = Path(__file__).resolve().parents[2]
     try:
-        out = subprocess.run(["git", "-C", str(src), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, timeout=5, check=False)
+        out = subprocess.run(["git", "-C", str(src), "rev-parse", "--short=12", "HEAD"], capture_output=True,
+                             stdin=subprocess.DEVNULL, text=True, timeout=5, check=False,
+                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         if out.returncode == 0 and out.stdout.strip():
             return out.stdout.strip()
     except (OSError, subprocess.SubprocessError):

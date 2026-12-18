@@ -1343,11 +1343,15 @@ class Bridge(AdminMixin, QueryMixin):
         elif status in ('failed','paused','cancelled'):
             n = row['retries'] + (status!='paused')
             if status=='paused' or (n<=3 and self.api(url+'/resume-state')['resumable']):
+                if row.get('cancelled'):
+                    return
                 self.api(url+'/resume',{})
                 update.update(resumed=True,retries=n)
             else:
-                update.update(error=BUILD_ERROR)
+                update.update(error=BUILD_ERROR, error_code='build_error')
         with self.mutex:
+            if row.get('cancelled'):
+                return
             if any(row.get(k)!=v for k,v in update.items()):
                 row.update(update)
                 self.persist()
@@ -1413,7 +1417,7 @@ class Bridge(AdminMixin, QueryMixin):
             runs=list(self.pending.items())
             sources=[r['engine_id'] for r in self.state['retired']
                      if r.get('engine_id') and not r.get('detached')]
-            for item in self.state.get('sessions', {}).values():
+            for _, _, item in self._owners():
                 sources.extend(r['engine_id'] for r in item.get('retired', [])
                                if r.get('engine_id') and not r.get('detached'))
         pending=False

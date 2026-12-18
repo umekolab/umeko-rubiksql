@@ -509,8 +509,17 @@ class RunService:
                         future = task if isinstance(task, asyncio.Future) else asyncio.wrap_future(task)
                         remaining = max(0.0, deadline - asyncio.get_running_loop().time())
                         await asyncio.wait_for(asyncio.gather(future, return_exceptions=True), remaining)
-                # Foreground cleanup can hand off a final cursor save.
-                saves.extend(rid for rid in foreground if rid in self._result_saves)
+            # Both owners may transfer a cursor to a new save task as they exit.
+            # Do not cancel an existing save twice while its finally block drains.
+            with self._lock:
+                handed_off = {rid: self._result_saves[rid] for rid in (*auxiliary, *foreground)
+                              if rid in self._result_saves and rid not in saves}
+            for rid, (_, scope, task) in handed_off.items():
+                for src in scope.sources:
+                    if src.id == source_id:
+                        src.cancel_sql()
+                task.cancel()
+                saves.append(rid)
             await wait_tasks(saves)
         except asyncio.TimeoutError as exc:
             raise Conflict("取消数据源任务超时", code="source_cancel_timeout") from exc

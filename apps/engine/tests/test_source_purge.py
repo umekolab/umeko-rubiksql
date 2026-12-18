@@ -29,6 +29,39 @@ class _Rows:
 
 
 class SourceCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_auxiliary_hands_off_cursor_while_cancelled(self):
+        from unittest.mock import Mock
+        service = RunService.__new__(RunService)
+        service._lock = threading.Lock()
+        service._tasks = {}
+        service._cancel = set()
+        service._suspended = {}
+        service._result_saves = {}
+        service.exports = SimpleNamespace(active_source_ids=set)
+        source = SimpleNamespace(id="target", cancel_sql=Mock())
+        scope = SimpleNamespace(sources=[source])
+        drained = asyncio.Event()
+
+        async def save():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                drained.set()
+
+        async def wording():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                service._result_saves["r"] = (None, scope, asyncio.create_task(save()))
+                await asyncio.sleep(0)
+
+        service._auxiliary = {"r": (None, scope, asyncio.create_task(wording()))}
+        await asyncio.sleep(0)
+        await service.cancel_source("target", timeout=2)
+        self.assertTrue(drained.is_set())
+        self.assertEqual(source.cancel_sql.call_count, 2)
+
     async def test_force_cancels_only_target_run_and_waits_export(self):
         target = asyncio.create_task(asyncio.sleep(60))
         sibling = asyncio.create_task(asyncio.sleep(60))
