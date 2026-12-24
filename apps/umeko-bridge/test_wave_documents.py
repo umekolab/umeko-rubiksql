@@ -392,6 +392,29 @@ class Documents(unittest.IsolatedAsyncioTestCase):
         for base in ("/admin/scopes/global", PROJ):
             self.assertEqual(len((await self.http("GET", base + "/documents"))["documents"]), 1)
 
+    async def test_structured_document_error_codes(self):
+        scanned = self.root / "scanned.pdf"
+        scanned.write_bytes(
+            b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+            b"2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n"
+            b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>>endobj\n"
+            b"xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n"
+            b"0000000054 00000 n \n0000000105 00000 n \n"
+            b"trailer<</Size 4/Root 1 0 R>>\nstartxref\n170\n%%EOF\n"
+        )
+        empty = self.root / "blank.txt"
+        empty.write_text("   \n\t  ", encoding="utf8")
+        encrypted = self.root / "locked.docx"
+        encrypted.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 512)
+        for path, code in (
+            (scanned, "pdf_no_extractable_text"),
+            (empty, "empty_document"),
+            (encrypted, "encrypted_document"),
+        ):
+            resp = await self.client.post(BASE + "/documents", json=dict(path=str(path)))
+            self.assertEqual(resp.status_code, 400, (code, resp.text))
+            self.assertEqual(resp.json().get("error_code"), code, resp.text)
+
     async def test_mixed(self):
         bridge = self.service.bridge
         ready = threading.Event()

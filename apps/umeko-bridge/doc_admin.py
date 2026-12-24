@@ -62,6 +62,10 @@ def _publish(root, bridge, kind, owner, payload, doc_id=None):
         fmt = source.suffix.lower().lstrip(".")
         if fmt not in DOCUMENT_FORMATS or not source.is_file():
             raise ValueError("invalid document path or format")
+        if fmt == "docx":
+            with source.open("rb") as handle:
+                if handle.read(8) == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+                    raise AdminError(400, {"error": "encrypted_document", "error_code": "encrypted_document"})
         name = payload.get("display_name") or payload.get("name") or (
             source.name if payload.get("path") else old["display_name"])
         if not isinstance(name, str) or not name.strip():

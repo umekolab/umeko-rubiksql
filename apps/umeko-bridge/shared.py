@@ -314,6 +314,8 @@ def admin_engine_error(response):
     except ValueError:
         body = None
     if isinstance(body, dict) and body.get('error'):
+        if isinstance(body['error'], dict) and body['error'].get('code') and 'error_code' not in body:
+            body = {**body, 'error_code': body['error']['code']}
         return body
     return {'error': 'engine_error'}
 

@@ -764,6 +764,18 @@ class DocumentService:
 
         def failed(document, exc):
             if document_owner(source_id).is_container:
+                if isinstance(exc, ValidationError) and exc.code != 'validation_error':
+                    raise exc
+                cause = exc
+                while cause is not None:
+                    if type(cause).__name__ in ('PDFPasswordIncorrect', 'PDFEncryptionError'):
+                        raise ValidationError('该文档已加密或受密码保护，请先取消密码后再导入。',
+                                              code='encrypted_document') from exc
+                    cause = cause.__cause__ or cause.__context__
+                text = str(exc).lower()
+                if 'encrypt' in text or 'password' in text or '加密' in text:
+                    raise ValidationError('该文档已加密或受密码保护，请先取消密码后再导入。',
+                                          code='encrypted_document') from exc
                 raise ValidationError('文档解析或索引失败') from exc
             from ..sources.redact import public_error
             failed_files.append({'path': document['path'], 'error': public_error(exc)})
@@ -858,7 +870,10 @@ class DocumentService:
                     owner['row_key'] = dict(zip(owner['key'], owner['value'])) if isinstance(owner['key'], list) else {owner['key']: owner['value']}
                 chunks = chunk_pages(pages)
                 if not chunks and not use_model_metadata:
-                    raise ValidationError('文档没有可读取的文本')
+                    if any('pdf_no_extractable_text' in str(w.get('warning', '')) for w in parse_warnings):
+                        raise ValidationError('该 PDF 未包含可提取的文字（可能是扫描图片），请先 OCR 处理后再导入。',
+                                              code='pdf_no_extractable_text')
+                    raise ValidationError('该文档是空的，没有可索引的文字内容。', code='empty_document')
                 if use_model_metadata:
                     metadata = read_file_metadata_sync(self.models, pages)
                     title = metadata.pop('title', None)
