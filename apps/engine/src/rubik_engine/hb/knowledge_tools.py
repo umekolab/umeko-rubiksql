@@ -76,7 +76,7 @@ def _table_catalog(ws, db_id: str) -> dict:
     allowed = ws.allowed
     # One generation-aware owner publishes this value. A second cache could
     # resurrect an old read after a concurrent writer had already cleared it.
-    base = MainWorkspace(version, source_id=db_id, rule_owner=None)
+    base = MainWorkspace(version, source_id=db_id, rule_owner=None, public_catalog=True)
     catalog = version.cached_metadata("catalog", db_id, lambda: _load_table_catalog(base, db_id))
     if catalog.get("error"):
         return catalog

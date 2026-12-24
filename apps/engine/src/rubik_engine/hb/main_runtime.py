@@ -224,7 +224,9 @@ class MainWorkspace:
     never return them and they never take a Top-K slot.
     """
     def __init__(self, workspace, *, source_id: str | None = None, allowed: set[str] | None = None, hide_overview: bool = False,
-                 rule_owner: str | None = None, configured_restriction: bool = False):
+                 rule_owner: str | None = None, configured_restriction: bool = False,
+                 public_catalog: bool = False):
+        self.public_catalog = public_catalog
         self.workspace = workspace
         self._raw = workspace._ws
         self.source_id = source_id
@@ -242,7 +244,7 @@ class MainWorkspace:
             return
         # Host-selected run descriptions are request scoped. They must win over
         # baked metadata and never enter cached_metadata or the shared workspace.
-        run_items = _RUN_DESCRIPTIONS.get() or ()
+        run_items = () if self.public_catalog else _RUN_DESCRIPTIONS.get()
         for raw in run_items:
             if not isinstance(raw, dict):
                 continue
