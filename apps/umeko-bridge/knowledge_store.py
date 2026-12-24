@@ -1,6 +1,6 @@
 """Bridge-owned cold-readable SQLite metadata store."""
 from __future__ import annotations
-import json, re, sqlite3, time
+import json, re, sqlite3, time, threading
 from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
@@ -15,9 +15,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS container_owner ON document_containers(owner_k
 CREATE TABLE IF NOT EXISTS document_collections(container_id TEXT NOT NULL,collection_id TEXT NOT NULL,logical_source_id TEXT,revision INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(container_id,collection_id),FOREIGN KEY(container_id) REFERENCES document_containers(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS document_records(id TEXT PRIMARY KEY,container_id TEXT NOT NULL,collection_id TEXT NOT NULL,logical_source_id TEXT,display_name TEXT NOT NULL,source_path TEXT,staged_path TEXT,format TEXT NOT NULL,page_count INTEGER,chunk_count INTEGER,revision INTEGER NOT NULL DEFAULT 1,state TEXT NOT NULL DEFAULT 'ready',error TEXT,warnings_json TEXT,document_revision INTEGER NOT NULL DEFAULT 1,metadata_method TEXT DEFAULT 'local_only',created_at REAL NOT NULL,updated_at REAL NOT NULL,FOREIGN KEY(container_id) REFERENCES document_containers(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS knowledge_projections(item_id TEXT NOT NULL,engine_id TEXT NOT NULL,applied_revision INTEGER NOT NULL,state TEXT NOT NULL,error TEXT,updated_at REAL NOT NULL,PRIMARY KEY(item_id,engine_id));
+CREATE TABLE IF NOT EXISTS knowledge_revisions(scope_key TEXT PRIMARY KEY,revision INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS knowledge_preview_commits(commit_id TEXT PRIMARY KEY,preview_id TEXT NOT NULL,owner_kind TEXT NOT NULL,owner_id TEXT NOT NULL,response_json TEXT NOT NULL,created_at REAL NOT NULL);
 '''
 
 from contextlib import contextmanager
+
+_ACTIVE_DB = threading.local()
 
 
 def path_for(root):
@@ -27,6 +31,14 @@ def path_for(root):
 @contextmanager
 def database(root, *, write=False):
     path = path_for(root)
+    active = getattr(_ACTIVE_DB, "connection", None)
+    active_root = getattr(_ACTIVE_DB, "root", None)
+    if active is not None and active_root == str(path.resolve()):
+        # Nested store helpers participate in the outer transaction.  This is
+        # important for preview commit, which writes its idempotency row and
+        # canonical items atomically.
+        yield active
+        return
     if write:
         path.parent.mkdir(parents=True, exist_ok=True)
     elif not path.is_file():
@@ -40,13 +52,80 @@ def database(root, *, write=False):
             db.execute("PRAGMA foreign_keys=ON")
             db.executescript(SCHEMA)
             db.execute("BEGIN IMMEDIATE")
-        with db:
-            yield db
+            _migrate_schema(db)
+        previous = (getattr(_ACTIVE_DB, "connection", None), getattr(_ACTIVE_DB, "root", None))
+        if write:
+            _ACTIVE_DB.connection, _ACTIVE_DB.root = db, str(path.resolve())
+        try:
+            with db:
+                yield db
+        finally:
+            if write:
+                _ACTIVE_DB.connection, _ACTIVE_DB.root = previous
 
 
 def initialize(root):
     with database(root, write=True):
         pass
+
+
+@contextmanager
+def atomic(root):
+    """Expose one atomic bridge-store transaction to admin/preview code.
+
+    Callers must use this only for local SQLite work.  Network calls remain
+    outside the transaction so an unavailable engine cannot hold the database
+    writer lock.
+    """
+    with database(root, write=True) as db:
+        yield db
+
+
+def _migrate_schema(db):
+    """Apply small, transaction-safe migrations for stores created by Wave A.
+
+    The bridge deliberately keeps this migration in the same transaction used by
+    every writer.  A description's table-level column is represented by an empty
+    string so SQLite's unique index treats it as one canonical row.
+    """
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_description_identity'").fetchone():
+        return
+    # Existing databases may have pre-canonical NULL column values.  Keep the
+    # newest row for a duplicate identity before creating the partial index.
+    db.execute("UPDATE knowledge_items SET column_name='' WHERE kind='description' AND column_name IS NULL")
+    db.execute("UPDATE knowledge_items SET title=CASE WHEN column_name='' OR column_name IS NULL THEN table_name ELSE table_name||'.'||column_name END WHERE kind='description' AND (title IS NULL OR title='')")
+    dupes = db.execute("""SELECT owner_kind,owner_id,COALESCE(logical_source_id,''),COALESCE(table_name,''),COALESCE(column_name,''),COUNT(*)
+                         FROM knowledge_items WHERE kind='description'
+                         GROUP BY owner_kind,owner_id,COALESCE(logical_source_id,''),COALESCE(table_name,''),COALESCE(column_name,'') HAVING COUNT(*)>1""").fetchall()
+    for owner_kind, owner_id, source_id, table_name, column_name, _ in dupes:
+        rows = db.execute("""SELECT id FROM knowledge_items WHERE kind='description' AND owner_kind=? AND owner_id=?
+                            AND COALESCE(logical_source_id,'')=? AND COALESCE(table_name,'')=? AND COALESCE(column_name,'')=?
+                            ORDER BY updated_at DESC,id""", (owner_kind,owner_id,source_id,table_name,column_name)).fetchall()
+        for old in rows[1:]:
+            db.execute("DELETE FROM knowledge_projections WHERE item_id=?", (old[0],))
+            db.execute("DELETE FROM knowledge_items WHERE id=?", (old[0],))
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_description_identity ON knowledge_items(
+                owner_kind, owner_id, COALESCE(logical_source_id,''), COALESCE(table_name,''), COALESCE(column_name,''))
+                WHERE kind='description'""")
+
+
+def _scope_key(kind, owner):
+    return f"{kind}:{owner}"
+
+
+def get_revision(root, kind, owner):
+    _owner(kind, owner)
+    with database(root) as db:
+        if db is None:
+            return 0
+        row = db.execute("SELECT revision FROM knowledge_revisions WHERE scope_key=?", (_scope_key(kind, owner),)).fetchone()
+        return int(row[0]) if row else 0
+
+
+def _bump_revision(db, kind, owner):
+    key = _scope_key(kind, owner)
+    db.execute("INSERT INTO knowledge_revisions(scope_key,revision) VALUES(?,1) ON CONFLICT(scope_key) DO UPDATE SET revision=knowledge_revisions.revision+1", (key,))
+    return int(db.execute("SELECT revision FROM knowledge_revisions WHERE scope_key=?", (key,)).fetchone()[0])
 
 
 def _owner(kind, owner):
@@ -105,6 +184,7 @@ def _write_rule(root, kind, owner, payload, rule_id=None):
                       ON CONFLICT(id) DO UPDATE SET logical_source_id=:logical_source_id,title=:title,
                       rule_key=:rule_key,content=:content,triggers_json=:triggers_json,enabled=:enabled,
                       revision=:revision,origin=:origin,updated_at=:updated_at""", item)
+        _bump_revision(db, kind, owner)
         return _rule(item)
 
 
@@ -117,9 +197,187 @@ def update_rule(root, kind, owner, rule_id, payload):
 
 
 def delete_rule(root, kind, owner, rule_id):
+    _owner(kind, owner)
     with database(root, write=True) as db:
-        return bool(db.execute("""DELETE FROM knowledge_items WHERE id=? AND kind='rule'
+        changed = bool(db.execute("""DELETE FROM knowledge_items WHERE id=? AND kind='rule'
                                AND owner_kind=? AND owner_id=?""", (rule_id, kind, owner)).rowcount)
+        if changed:
+            _bump_revision(db, kind, owner)
+        return changed
+
+
+def _description(row, projection=None):
+    item = dict(row)
+    item["column_name"] = item.get("column_name") or ""
+    item["enabled"] = bool(item.get("enabled", 1))
+    if projection is not None:
+        projection = dict(projection)
+        item["projection"] = projection
+        item["projection_state"] = projection.get("state")
+        if projection.get("state") == "unmatched_column":
+            item["unmatched_column"] = True
+    else:
+        item.setdefault("projection", None)
+        item.setdefault("projection_state", None)
+    return item
+
+
+def list_descriptions(root, kind, owner, source_id=None, engine_id=None):
+    """Return canonical descriptions with the most recent projection state.
+
+    ``engine_id`` is optional because the cold GET admin path has no live
+    engine.  When omitted, the newest projection for each item is returned.
+    """
+    _owner(kind, owner)
+    with database(root) as db:
+        if db is None:
+            return []
+        sql = "SELECT * FROM knowledge_items WHERE kind='description' AND owner_kind=? AND owner_id=?"
+        params = [kind, owner]
+        if source_id is not None:
+            sql += " AND logical_source_id=?"
+            params.append(source_id)
+        sql += " ORDER BY updated_at DESC,id"
+        rows = db.execute(sql, params).fetchall()
+        result = []
+        for row in rows:
+            if engine_id:
+                projection = db.execute("SELECT * FROM knowledge_projections WHERE item_id=? AND engine_id=?", (row["id"], engine_id)).fetchone()
+            else:
+                projection = db.execute("SELECT * FROM knowledge_projections WHERE item_id=? ORDER BY updated_at DESC,engine_id LIMIT 1", (row["id"],)).fetchone()
+            result.append(_description(row, projection))
+        return result
+
+
+def _description_identity(db, kind, owner, source, table, column):
+    return db.execute("""SELECT * FROM knowledge_items WHERE kind='description' AND owner_kind=? AND owner_id=?
+                        AND COALESCE(logical_source_id,'')=COALESCE(?, '') AND COALESCE(table_name,'')=COALESCE(?, '')
+                        AND COALESCE(column_name,'')=COALESCE(?, '')""", (kind, owner, source, table, column)).fetchone()
+
+
+def upsert_descriptions(root, kind, owner, items):
+    """Upsert one or more canonical table/column descriptions.
+
+    The return value is always a list, allowing the bridge route to use the
+    same function for its single-item and batch forms.
+    """
+    _owner(kind, owner)
+    if isinstance(items, dict):
+        items = [items]
+    if not isinstance(items, list) or not items:
+        raise ValueError("items must be a non-empty list")
+    now = time.time()
+    result = []
+    with database(root, write=True) as db:
+        for payload in items:
+            if not isinstance(payload, dict):
+                raise ValueError("invalid description")
+            table = payload.get("table_name")
+            column = payload.get("column_name") or ""
+            content = payload.get("content")
+            source = payload.get("logical_source_id")
+            if not isinstance(table, str) or not table.strip():
+                raise ValueError("invalid table_name")
+            if not isinstance(column, str) or not isinstance(content, str):
+                raise ValueError("invalid description")
+            if source is not None and not isinstance(source, str):
+                raise ValueError("invalid logical_source_id")
+            if "enabled" in payload and not isinstance(payload["enabled"], bool):
+                raise ValueError("invalid enabled")
+            row = _description_identity(db, kind, owner, source, table, column)
+            if row:
+                item = dict(row)
+                item["revision"] = int(item.get("revision") or 0) + 1
+                item["updated_at"] = now
+                item["title"] = f"{table}.{column}" if column else table
+                item["content"] = content
+                if "enabled" in payload:
+                    item["enabled"] = int(payload["enabled"])
+                if payload.get("origin") is not None:
+                    if not isinstance(payload["origin"], str):
+                        raise ValueError("invalid origin")
+                    item["origin"] = payload["origin"]
+                db.execute("""UPDATE knowledge_items SET table_name=?,column_name=?,title=?,content=?,enabled=?,origin=?,revision=?,updated_at=? WHERE id=?""",
+                           (table,column,item["title"],content,item["enabled"],item["origin"],item["revision"],now,item["id"]))
+            else:
+                iid = "description_" + uuid4().hex[:16]
+                item = dict(id=iid,kind="description",owner_kind=kind,owner_id=owner,
+                            logical_source_id=source,table_name=table,column_name=column,
+                            title=f"{table}.{column}" if column else table,content=content,
+                            enabled=int(payload.get("enabled", True)),revision=1,
+                            origin=payload.get("origin") or "hand",created_at=now,updated_at=now)
+                if not isinstance(item["origin"], str):
+                    raise ValueError("invalid origin")
+                db.execute("""INSERT INTO knowledge_items(id,kind,owner_kind,owner_id,logical_source_id,table_name,column_name,title,content,enabled,revision,origin,created_at,updated_at)
+                              VALUES(:id,:kind,:owner_kind,:owner_id,:logical_source_id,:table_name,:column_name,:title,:content,:enabled,:revision,:origin,:created_at,:updated_at)""", item)
+            result.append(item)
+            _bump_revision(db, kind, owner)
+        # Return the actual rows, including stable SQLite types.
+        for i, item in enumerate(result):
+            row = db.execute("SELECT * FROM knowledge_items WHERE id=?", (item["id"],)).fetchone()
+            result[i] = _description(row)
+    return result
+
+
+def create_description(root, kind, owner, payload):
+    return upsert_descriptions(root, kind, owner, payload)[0]
+
+
+def delete_description(root, kind, owner, item_id):
+    _owner(kind, owner)
+    with database(root, write=True) as db:
+        row = db.execute("SELECT id FROM knowledge_items WHERE id=? AND kind='description' AND owner_kind=? AND owner_id=?", (item_id,kind,owner)).fetchone()
+        if not row:
+            return False
+        # There is no FK cascade on projections by design.  Clean these rows in
+        # the same transaction as the monotonic revision bump.
+        db.execute("DELETE FROM knowledge_projections WHERE item_id=?", (item_id,))
+        db.execute("DELETE FROM knowledge_items WHERE id=?", (item_id,))
+        _bump_revision(db, kind, owner)
+        return True
+
+
+def set_projection(root, item_id, engine_id, applied_revision, state="applied", error=None):
+    if not item_id or not engine_id:
+        raise ValueError("invalid projection identity")
+    with database(root, write=True) as db:
+        if not db.execute("SELECT 1 FROM knowledge_items WHERE id=? AND kind='description' AND revision=?",
+                          (item_id, applied_revision)).fetchone():
+            return  # An edit or delete won the race with this projection.
+        db.execute("""INSERT INTO knowledge_projections(item_id,engine_id,applied_revision,state,error,updated_at)
+                      VALUES(?,?,?,?,?,?) ON CONFLICT(item_id,engine_id) DO UPDATE SET applied_revision=excluded.applied_revision,
+                      state=excluded.state,error=excluded.error,updated_at=excluded.updated_at""",
+                   (item_id,engine_id,int(applied_revision),state,error,time.time()))
+
+
+def clear_projections(root, *, item_id=None, engine_id=None):
+    if item_id is None and engine_id is None:
+        return
+    with database(root, write=True) as db:
+        if item_id is not None and engine_id is not None:
+            db.execute("DELETE FROM knowledge_projections WHERE item_id=? AND engine_id=?", (item_id,engine_id))
+        elif item_id is not None:
+            db.execute("DELETE FROM knowledge_projections WHERE item_id=?", (item_id,))
+        else:
+            db.execute("DELETE FROM knowledge_projections WHERE engine_id=?", (engine_id,))
+
+
+def clear_engine_projections(root, engine_id):
+    """Remove all projection rows for a retired/deleted logical engine."""
+    clear_projections(root, engine_id=engine_id)
+
+
+def save_preview_commit(root, commit_id, preview_id, kind, owner, response):
+    if not all(isinstance(x, str) and x for x in (commit_id, preview_id, kind, owner)):
+        raise ValueError("invalid commit identity")
+    encoded = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+    with database(root, write=True) as db:
+        old = db.execute("SELECT response_json FROM knowledge_preview_commits WHERE commit_id=?", (commit_id,)).fetchone()
+        if old:
+            return json.loads(old[0]), False
+        db.execute("INSERT INTO knowledge_preview_commits(commit_id,preview_id,owner_kind,owner_id,response_json,created_at) VALUES(?,?,?,?,?,?)",
+                   (commit_id,preview_id,kind,owner,encoded,time.time()))
+        return response, True
 
 
 def ensure_container(root, kind, owner, cid=None, col=None, logical_source_id=None):
@@ -246,9 +504,17 @@ def mark_deleting(root, kind, owner):
 
 
 def purge_owner(root, kind, owner):
+    _owner(kind, owner)
     with database(root, write=True) as db:
         ids = [r[0] for r in db.execute("SELECT id FROM document_containers WHERE owner_kind=? AND owner_id=?",
                                         (kind, owner))]
+        item_ids = [r[0] for r in db.execute("SELECT id FROM knowledge_items WHERE owner_kind=? AND owner_id=? AND kind IN ('rule','description')",
+                                             (kind, owner))]
+        if item_ids:
+            db.executemany("DELETE FROM knowledge_projections WHERE item_id=?", ((x,) for x in item_ids))
         db.execute("DELETE FROM document_containers WHERE owner_kind=? AND owner_id=?", (kind, owner))
         db.execute("DELETE FROM knowledge_items WHERE owner_kind=? AND owner_id=?", (kind, owner))
+        db.execute("DELETE FROM knowledge_preview_commits WHERE owner_kind=? AND owner_id=?", (kind, owner))
+        for _ in item_ids:
+            _bump_revision(db, kind, owner)
         return ids

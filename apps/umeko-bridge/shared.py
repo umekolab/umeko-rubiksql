@@ -195,9 +195,16 @@ def tools(dispatch):
         return await dispatch(ctx,'list_data',{})
 
     @mcp.tool()
-    async def ask(question: str, ctx: Context, source: str | None = None, run_id: str | None = None, scope: Literal['session','project','global'] | None = None) -> dict:
+    async def ask(question: str, ctx: Context, source: str | None = None, run_id: str | None = None,
+                  scope: Literal['session','project','global'] | None = None,
+                  sources: list[str] | None = None, selection: Literal['all_ready'] | None = None) -> dict:
         """提问，或用 run_id 回答澄清问题。返回所用文件、答案、SQL 和完整 CSV 路径。"""
-        return await dispatch(ctx,'ask',dict(question=question,source=source,run_id=run_id,scope=scope))
+        args = dict(question=question, source=source, run_id=run_id, scope=scope)
+        if sources is not None:
+            args['sources'] = sources
+        if selection is not None:
+            args['selection'] = selection
+        return await dispatch(ctx, 'ask', args)
     return mcp
 
 
@@ -402,6 +409,21 @@ class Service:
                             read_scopes=item['read_scopes'])
 
     def admin_request(self, root, request, body):
+        from scope_admin import AdminError
+        try:
+            # Serialize canonical rule mutations with the final rebuild swap.
+            bridge = self.bridge
+            if (bridge and request.method != 'GET' and
+                    re.fullmatch(r'/admin/(sessions|scopes)/[^/]+/rules(?:/[^/]+)?', request.url.path)):
+                with bridge.mutex:
+                    return self._admin_request(root, request, body)
+            return self._admin_request(root, request, body)
+        except (ValueError, TypeError, httpx.InvalidURL) as exc:
+            if re.search(r'/(descriptions|knowledge|rebuild)(/|$)', request.url.path):
+                raise AdminError(400, dict(error='invalid_request', error_code='invalid_request')) from exc
+            raise
+
+    def _admin_request(self, root, request, body):
         from scope_admin import read_sources, AdminError
         path = request.url.path
         method = request.method
@@ -410,6 +432,50 @@ class Service:
             return self.register_session(body.get('session_id'), body.get('token'),
                                          body.get('export_dir', MISSING),
                                          body.get('read_scopes', MISSING)), 200
+
+        knowledge = re.fullmatch(
+            r'/admin/(sessions|scopes)/([^/]+)/knowledge/(convert-preview|previews/([^/]+)(/commit)?)', path)
+        if knowledge:
+            import knowledge_preview as preview
+            import preview_commit
+            group, owner, operation, pid, commit = knowledge.groups()
+            kind = 'session' if group == 'sessions' else ('global' if owner == 'global' else 'project')
+            validate_owner(kind, owner)
+            if method == 'POST' and operation == 'convert-preview':
+                try:
+                    chat = admin_chat(request.headers, body)
+                except (ValueError, httpx.InvalidURL) as exc:
+                    raise AdminError(400, dict(error='model_required', error_code='model_required')) from exc
+                bridge = self.ensure_bridge()
+                result = preview.start_preview(root, bridge, body.get('kind'), kind, owner, body, chat=chat)
+                return result, 202 if result['status'] in ('queued', 'running') else 200
+            if method == 'POST' and commit:
+                prior = preview_commit.replay(root, kind, owner, pid, body.get('commit_id'))
+                if prior is not None:
+                    return prior, 200
+                return preview_commit.commit(root, self.ensure_bridge(), kind, owner, pid, body), 200
+            if pid and not commit and method in ('GET', 'DELETE'):
+                record = preview.get_preview(pid)
+                if (record['owner_kind'], record['owner_id']) != (kind, owner):
+                    raise AdminError(404, dict(error='preview_not_found', error_code='preview_not_found'))
+                return (record if method == 'GET' else preview.cancel_preview(pid)), 200
+            raise AdminError(400, dict(error='invalid_operation', error_code='invalid_operation'))
+
+        desc = re.fullmatch(r'/admin/(sessions|scopes)/([^/]+)/descriptions(?:/([^/]+))?', path)
+        if desc:
+            group, owner, item_id = desc.groups()
+            kind = 'session' if group == 'sessions' else ('global' if owner == 'global' else 'project')
+            validate_owner(kind, owner)
+            if method == 'GET' and item_id is None:
+                from knowledge_store import list_descriptions
+                items = list_descriptions(root, kind, owner, params.get('source_id'))
+                return dict(scope_id=owner, kind=kind, descriptions=items), 200
+            from description_admin import put, remove
+            if method == 'PUT' and item_id is None:
+                return put(self.ensure_bridge(), kind, owner, body), 200
+            if method == 'DELETE' and item_id:
+                return remove(self.ensure_bridge(), kind, owner, item_id), 200
+            raise AdminError(400, dict(error='invalid_operation', error_code='invalid_operation'))
 
         # Canonical rules and document metadata are owned by the bridge.  GET
         # paths deliberately avoid ensure_bridge so they remain cold-readable.
@@ -520,8 +586,8 @@ class Service:
                 if file.suffix.lower() not in ('.csv', '.xlsx', '.xls') or not file.is_file():
                     raise ValueError('invalid file')
             body = {k: body[k] for k in ('name', 'path') if k in body}
-        elif method == 'DELETE' and source and not operation:
-            action = 'delete'
+        elif method == 'DELETE' and source and operation in (None, 'rebuild'):
+            action = 'cancel_rebuild' if operation else 'delete'
         else:
             raise ValueError('invalid operation')
         bridge = self.ensure_bridge()
@@ -531,7 +597,7 @@ class Service:
             raise RuntimeError('engine unavailable')
         model = bridge.ensure_chat_model(settings) if settings else None
         result = bridge.admin_source(kind, owner, source, action, body, model, force == 'true')
-        return result, 200 if action == 'delete' else 202
+        return result, 200 if action in ('delete', 'cancel_rebuild') else 202
 
     def revoke_session_token(self, session_id):
         for token,sid in list(self.session_tokens.items()):
@@ -830,7 +896,7 @@ async def daemon(host_managed=False):
                 response=JSONResponse(dict(pid=info['pid'], started=info['started'],
                                            exiting=exiting, shared=host_managed))
                 return await response(scope, receive, send)
-            from contract import CAPABILITIES, DOCUMENT_FORMATS, PROTOCOL_VERSION
+            from contract import CAPABILITIES, DOCUMENT_FORMATS, PROTOCOL_VERSION, VERSION
             bridge=service.bridge
             engine_health={}
             if bridge and getattr(bridge,'url',None):
@@ -841,7 +907,7 @@ async def daemon(host_managed=False):
             response=JSONResponse(dict(pid=info['pid'],started=info['started'],exiting=exiting,
                 shared=host_managed,
                 capabilities=CAPABILITIES, document_formats=DOCUMENT_FORMATS,
-                protocol_version=PROTOCOL_VERSION,
+                protocol_version=PROTOCOL_VERSION, bridge_version=VERSION,
                 max_home_length=MAX_HOME_LENGTH,max_hb_home_length=MAX_HB_HOME_LENGTH,
                 code_page=code_page(),endpoint_checks=getattr(service.bridge,"endpoint_checks",0),
                 embed_running=bool(getattr(getattr(bridge,'relay',None),'embed_proc',None)

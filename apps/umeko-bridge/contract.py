@@ -15,7 +15,8 @@ import rubik
 VERSION = '0.4.0'
 PROTOCOL_VERSION = 4
 CAPABILITIES = ['scopes_v3', 'schema_v1', 'lazy_stdio', 'history_v1', 'documents_v1',
-                'document_only_runs_v1', 'knowledge_v1', 'history_v2']
+                'document_only_runs_v1', 'knowledge_v1', 'history_v2',
+                'multisource_ask_v1', 'knowledge_preview_v1']
 DOCUMENT_FORMATS = ['docx', 'md', 'txt', 'pdf', 'html', 'htm', 'eml']
 
 

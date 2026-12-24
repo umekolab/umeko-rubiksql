@@ -121,6 +121,10 @@ class Relay:
             secret=secrets.token_urlsafe(32)
         self.embed_token=hmac.new(secret.encode('ascii'),b'rubik-relay-embed-v1',hashlib.sha256).hexdigest()
         self.routes={}
+        # Ephemeral conversion routes keep their own in-flight task set.  A
+        # cancelled preview must never affect a regular ask that shares the
+        # same upstream model.
+        self._route_tasks={}
         self.embed_proc=None
         self.embed_port=None
         self.embed_name=None
@@ -299,17 +303,49 @@ class Relay:
         validate_url(settings[0])
         with self._state_lock:
             for path,stored in self.routes.items():
-                if settings==stored:
+                if path not in self._route_tasks and settings==stored:
                     break
             else:
                 path='/relay/'+secrets.token_urlsafe(24)+'/v1/chat/completions'
                 self.routes[path]=settings
                 # A shared daemon can serve many historical conversations.
                 # Keep credential routes bounded and evict oldest entries.
-                while len(self.routes)>128:
-                    self.routes.pop(next(iter(self.routes)))
+                while len(self.routes) - len(self._route_tasks) > 128:
+                    self.routes.pop(next(p for p in self.routes if p not in self._route_tasks))
         return dict(name='Cowork',model=settings[2],api_key=self.token,
                     base_url=f'http://127.0.0.1:{self.port}'+path.removesuffix('/chat/completions'))
+
+    def ephemeral_entry(self, settings):
+        """Create an unshared route for one conversion preview.
+
+        The route is intentionally never de-duplicated with :meth:`entry`.
+        Callers must invoke :meth:`revoke` when the job finishes or is
+        cancelled.  ``settings`` has the same ``(url, key, model)`` shape as
+        ``entry``.
+        """
+        validate_url(settings[0])
+        with self._state_lock:
+            path='/relay/'+secrets.token_urlsafe(24)+'/v1/chat/completions'
+            self.routes[path]=tuple(settings)
+            self._route_tasks.setdefault(path,set())
+        return dict(name='Cowork',model=settings[2],api_key=self.token,
+                    base_url=f'http://127.0.0.1:{self.port}'+path.removesuffix('/chat/completions'),
+                    route=path)
+
+    def revoke(self, path):
+        """Revoke one route and cancel only its active forward requests."""
+        with self._state_lock:
+            self.routes.pop(path, None)
+            tasks=list(self._route_tasks.pop(path, set()))
+        for task in tasks:
+            try:
+                loop=task.get_loop()
+                if loop.is_running():
+                    loop.call_soon_threadsafe(task.cancel)
+                else:
+                    task.cancel()
+            except Exception:
+                pass
 
     async def __call__(self,scope,receive,send):
         req=Request(scope,receive)
@@ -348,10 +384,24 @@ class Relay:
         async def disconnected():
             while (await receive())['type']!='http.disconnect':
                 pass
-        tasks=[asyncio.create_task(f()) for f in (forward,disconnected)]
+        # A revoke may have raced the body read. Admit and register together.
+        with self._state_lock:
+            admitted = req.url.path in self.routes
+            if admitted:
+                tasks=[asyncio.create_task(f()) for f in (forward,disconnected)]
+                if req.url.path in self._route_tasks:
+                    self._route_tasks[req.url.path].add(tasks[0])
+        if not admitted:
+            return await Response(status_code=404)(scope,receive,send)
         try:
             await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
         finally:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks,return_exceptions=True)
+            with self._state_lock:
+                owned=self._route_tasks.get(req.url.path)
+                if owned is not None:
+                    owned.discard(tasks[0])
+                    if not owned and req.url.path not in self.routes:
+                        self._route_tasks.pop(req.url.path,None)

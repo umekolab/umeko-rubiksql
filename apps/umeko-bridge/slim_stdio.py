@@ -81,6 +81,8 @@ _TOOL_SCHEMAS = [
         "inputSchema": {"properties": {
             "question": {"title": "Question", "type": "string"},
             "source": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Source"},
+            "sources": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}], "default": None, "title": "Sources"},
+            "selection": {"anyOf": [{"const": "all_ready", "type": "string"}, {"type": "null"}], "default": None, "title": "Selection"},
             "run_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Run Id"},
             "scope": {"anyOf": [{"enum": ["session", "project", "global"], "type": "string"}, {"type": "null"}], "default": None, "title": "Scope"},
         }, "required": ["question"], "title": "askArguments", "type": "object"},

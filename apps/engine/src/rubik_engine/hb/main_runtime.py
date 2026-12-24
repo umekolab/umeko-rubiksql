@@ -28,6 +28,7 @@ from .chroma_freshness import native_write
 log = logging.getLogger(__name__)
 _SOURCE = ContextVar("main_tool_source")
 _OWNER = ContextVar("main_tool_rule_owner", default="")
+_RUN_DESCRIPTIONS = ContextVar("main_tool_run_descriptions", default=())
 
 _CROSS_SCOPE_FIELDS = {"profile_desc", "profile_metrics", "knowledge_metadata"}
 
@@ -237,13 +238,52 @@ class MainWorkspace:
     def _load_descriptions(self):
         """Resolve the asking user's targets for the current source epochs."""
         self._descriptions = {"TableEntity": {}, "ColumnEntity": {}}
-        if not self.rule_owner or not self.source_id:
+        if not self.source_id:
+            return
+        # Host-selected run descriptions are request scoped. They must win over
+        # baked metadata and never enter cached_metadata or the shared workspace.
+        run_items = _RUN_DESCRIPTIONS.get() or ()
+        for raw in run_items:
+            if not isinstance(raw, dict):
+                continue
+            sid = raw.get("source_id") or raw.get("logical_source_id")
+            if sid is not None and str(sid) != str(self.source_id):
+                continue
+            table = raw.get("table_name", raw.get("table"))
+            if not isinstance(table, str) or not table.strip():
+                continue
+            column = raw.get("column_name", raw.get("column"))
+            kind = "column" if isinstance(column, str) and column.strip() else "table"
+            column = column.strip() if kind == "column" else None
+            content = raw.get("content", raw.get("desc", ""))
+            if content is None:
+                content = ""
+            item = {"content": str(content), "origin": "run"}
+            index = self._descriptions["ColumnEntity" if column else "TableEntity"]
+            index[(table, column)] = item
+            if raw.get("source_id") and raw.get("logical_source_id"):
+                table = RelationIdentifier(schema="main", relation=table).stable_id
+                index[(table, column)] = item
+            # Some projections request only desc and object_id. Resolve IDs
+            # locally, without adding run values to the shared metadata cache.
+            from .projected_rows import source_rows
+            entity = self.workspace.entities.Column if column else self.workspace.entities.Table
+            filters = dict(table_name=table, name=column) if column else dict(name=table)
+            for match in source_rows(self.workspace, entity, self.source_id, ["object_id"], equal=filters):
+                index[("id", str(match["object_id"]))] = item
+        if not self.rule_owner:
             return
         cached = getattr(self.workspace, "cached_metadata", None)
         if callable(cached):
-            self._descriptions = cached("descriptions", (self.source_id, self.rule_owner), self._description_map)
+            personal = cached("descriptions", (self.source_id, self.rule_owner), self._description_map)
+            for entity_name, values in personal.items():
+                for key, value in values.items():
+                    self._descriptions[entity_name].setdefault(key, value)
         else:
-            self._descriptions = self._description_map()
+            personal = self._description_map()
+            for entity_name, values in personal.items():
+                for key, value in values.items():
+                    self._descriptions[entity_name].setdefault(key, value)
 
     def _description_map(self):
         from .projected_rows import source_rows
@@ -271,7 +311,7 @@ class MainWorkspace:
 
     def _overlay(self, entity):
         name = entity.__name__
-        if name not in {"TableEntity", "ColumnEntity"} or not self.rule_owner or not self.source_id:
+        if name not in {"TableEntity", "ColumnEntity"} or not self.source_id:
             return None
         self._load_descriptions()
         overrides = self._descriptions[name]
@@ -285,13 +325,20 @@ class MainWorkspace:
                 key = ("id", str(row["object_id"]))
             else:
                 key = (row.get("name"), None) if name == "TableEntity" else (row.get("table_name"), row.get("name"))
+            # Host run descriptions are keyed by logical table/column names,
+            # while persisted rows also carry an opaque object_id. Fall back to
+            # the stable schema names when no owner rule has an id-keyed entry.
+            if key not in overrides:
+                key = ((row.get("name"), None) if name == "TableEntity"
+                       else (row.get("table_name"), row.get("name")))
             if key not in overrides:
                 return row
-            # Both sources stay visible. Personal text may be a supplement rather
-            # than a complete replacement; the prompt decides conflicting meaning.
-            # This projection never changes the shared metadata, profile or vector.
+            # Run overlays are authoritative. An empty value explicitly clears a
+            # baked description during a rebuild or deletion catch-up.
             item = copy.deepcopy(overrides[key])
             description, origin = item["content"], item["origin"]
+            if origin == "run":
+                return {**row, "personal_description": item, "desc": description}
             item["public_content"] = row.get("desc") or ""
             heading = "Personal description (higher priority)" if origin in {"hand", "confirmed"} else "Personal description"
             return {**row, "personal_description": item, "desc": (
@@ -642,13 +689,14 @@ _EMBED_TIMER = ContextVar("main_tool_embed_timer", default=None)
 
 
 @contextmanager
-def bind_source(source, embed, owner: str = ""):
+def bind_source(source, embed, owner: str = "", run_descriptions=None):
     """把数据源与向量模型绑定到本次工具调用；向量化请求的用时累计在上下文里，工具正文用它写分段耗时日志。
 
     ``owner``：提问人的规则归属键。规则检索只看得到这个人自己保存的规则和数据源本身的规则；空串 = 谁的都看不到。
     """
     token = _SOURCE.set(source)
     owner_token = _OWNER.set(owner or "")
+    descriptions_token = _RUN_DESCRIPTIONS.set(tuple(run_descriptions or ()))
     timer = _EMBED_TIMER.set([0.0, 0])
 
     def timed_embed(text):
@@ -666,6 +714,7 @@ def bind_source(source, embed, owner: str = ""):
     finally:
         _EMBED_TIMER.reset(timer)
         _OWNER.reset(owner_token)
+        _RUN_DESCRIPTIONS.reset(descriptions_token)
         _SOURCE.reset(token)
 
 

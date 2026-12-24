@@ -89,6 +89,36 @@ def _path(value):
 
 def _new_id(): return "src_"+uuid4().hex[:16]
 
+def _knowledge_revision(root, owner_kind, owner_id):
+    from knowledge_store import get_revision
+    return get_revision(root, owner_kind, owner_id)
+
+
+def _description_documents(root, owner_kind, owner_id, source_id, tables, engine_id=None):
+    from knowledge_store import list_descriptions
+    schema = {t['name']: {c['name'] for c in t['columns']} for t in tables}
+    docs, unmatched = {}, []
+    for item in list_descriptions(root, owner_kind, owner_id, source_id):
+        table, column = item['table_name'], item['column_name']
+        if not item['enabled'] or not item['content'].strip():
+            continue
+        if table not in schema or (column and column not in schema[table]):
+            unmatched.append((item['id'], item['revision'], table, column))
+            continue
+        doc = docs.setdefault(table, dict(relation=table, columns=[]))
+        if column:
+            doc['columns'].append(dict(name=column, description=item['content']))
+        else:
+            doc['description'] = item['content']
+    return dict(version=1, tables=list(docs.values())), unmatched
+
+
+def _record_unmatched(root, engine_id, unmatched):
+    from knowledge_store import set_projection
+    for item_id, revision, _, _ in unmatched:
+        set_projection(root, item_id, engine_id, revision, 'unmatched_column')
+
+
 class AdminMixin:
     def _owners(self):
         for kind, group in (('session', 'sessions'), ('project', 'scopes')):
@@ -116,6 +146,9 @@ class AdminMixin:
                 removed += 1
             except OSError:
                 deferred.append(str(path))
+        if engine:
+            from knowledge_store import clear_engine_projections
+            clear_engine_projections(self.root, engine)
         with self.mutex:
             if deferred:
                 self.state['delete_retries'].extend(deferred)
@@ -151,7 +184,15 @@ class AdminMixin:
                 row = files.get(key)
                 if action != 'add' and not row:
                     raise AdminError(404, {'error':'source_not_found'})
-                if action == 'delete':
+                if action == 'cancel_rebuild':
+                    if not row.get('pending_rebuild'):
+                        raise AdminError(409, {'error':'no_pending_rebuild'})
+                    # Release the session lock before purging the candidate's
+                    # engine source.  E1 remains in ``row`` throughout.
+                    candidate = row.get('pending_rebuild')
+                    candidate['cancelled'] = True
+                    self.persist()
+                elif action == 'delete':
                     retired = [r for r in owner.get('retired', [])
                                if r.get('source_id') == source_id or r.get('key') == key]
                     pins = sum(self.pins.get(r.get('engine_id'), 0) for r in [row, *retired])
@@ -167,8 +208,13 @@ class AdminMixin:
                         if os.path.normcase(str(Path(other['path']).resolve())) == os.path.normcase(str(path)):
                             raise AdminError(409, {'error':'duplicate_source',
                                                    'source_id':other.get('source_id') or other.get('source')})
-                    if row and row.get('converting'):
+                    if row and (row.get('converting') or row.get('state') in ('learning', 'resuming')):
                         raise AdminError(409, {'error':'source_building'})
+            if action == 'cancel_rebuild':
+                self._discard_candidate(owner, row)
+                with self.mutex:
+                    self.persist()
+                return _item(row, owner_id, kind)
             if action == 'delete':
                 try:
                     self._discard_candidate(owner, row)
@@ -199,7 +245,10 @@ class AdminMixin:
                           profile_columns=bool(model_id), chat_model_id=model_id,
                           starter_done=not model_id, suggested_questions=[], retries=0,
                           created_at=(row or {}).get('created_at', now), updated_at=now,
-                          project_id=owner['project_id'], state='received')
+                          project_id=owner['project_id'], state='received',
+                          owner_kind=kind, owner_id=owner_id,
+                          build_stage='building', is_candidate=bool(row),
+                          snapshot_revision=_knowledge_revision(self.root, kind, owner_id))
             with self.mutex:
                 if row:
                     row['pending_rebuild'] = target
@@ -218,11 +267,20 @@ class AdminMixin:
                     if row.get('ready') and ('profile_columns' in row or kind != 'session'):
                         row['starter_done'] = True
                     candidate = row.get('pending_rebuild')
-                    if candidate and candidate.get('profile_columns'):
-                        owner.setdefault('retired', []).append(row.pop('pending_rebuild'))
-                        candidate['cancelled'] = True
-                        continue
                     target = candidate or row
+                    # A crash during the post-build phase must never promote a
+                    # candidate merely because the engine job was done.  Keep
+                    # E1 as the active row and let the monitor re-enter the
+                    # description catch-up phase.
+                    if candidate:
+                        candidate.update(is_candidate=True, owner_kind=kind, owner_id=owner_id)
+                        if candidate.get('cancelled'):
+                            owner.setdefault('retired', []).append(row.pop('pending_rebuild'))
+                            continue
+                        if candidate.get('ready') or candidate.get('build_stage') in (
+                                'applying_descriptions', 'validating', 'ready_to_swap'):
+                            candidate.update(ready=False, build_stage='applying_descriptions')
+                            continue
                     if target.get('ready') or target.get('error') or 'profile_columns' not in target:
                         continue
                     target['project_id'] = owner['project_id']
@@ -235,6 +293,39 @@ class AdminMixin:
                     else:
                         target.update(state='learning', error_code=None)
             self.persist()
+
+    def _description_catchup(self, kind, owner_id, row, target):
+        """Apply canonical descriptions to a finished candidate without LLM safety checks."""
+        from description_admin import apply_items
+        from knowledge_store import list_descriptions
+        def cancelled():
+            return bool(target.get('cancelled') or row.get('cancelled') or
+                        row.get('pending_rebuild') is not target)
+        previous = target.get('baked_descriptions', [])
+        for _ in range(3):
+            if cancelled():
+                return False
+            target['build_stage'] = 'applying_descriptions'
+            revision = _knowledge_revision(self.root, kind, owner_id)
+            items = list_descriptions(self.root, kind, owner_id, row['source_id'])
+            current = {(x['table_name'], x['column_name']) for x in items}
+            deleted = [x for x in previous if (x['table_name'], x['column_name']) not in current]
+            if not apply_items(self, target, items, deleted=deleted, cancelled=cancelled):
+                return False
+            previous = items
+            target['build_stage'] = 'validating'
+            if cancelled():
+                return False
+            schema, _ = _inspect(self.root / target['db'])
+            if not schema or schema != target.get('tables'):
+                raise ValueError('candidate schema changed')
+            if revision == _knowledge_revision(self.root, kind, owner_id):
+                target.update(applied_revision=revision, build_stage='ready_to_swap')
+                return True
+        target['error'] = 'knowledge changed during rebuild'
+        target['error_code'] = 'knowledge_revision_churn'
+        target['build_stage'] = 'failed'
+        return False
 
     def monitor_admin_scopes(self):
         with self.mutex:
@@ -249,25 +340,45 @@ class AdminMixin:
                         or target.get('converting') or target.get('error') or target.get('state') == 'paused'):
                     continue
                 try:
-                    if not target.get('ready'):
+                    if not target.get('ready') and target.get('build_stage') not in (
+                            'applying_descriptions', 'validating', 'ready_to_swap'):
                         self.refresh(target)
+                    if target is not row and target.get('build_stage') in (
+                            'applying_descriptions', 'validating', 'ready_to_swap'):
+                        # Network calls stay outside self.mutex.  The identity
+                        # check below is the short atomic swap boundary.
+                        if not self._description_catchup(kind, owner_id, row, target):
+                            continue
+                        with self.mutex:
+                            current_revision = _knowledge_revision(self.root, kind, owner_id)
+                            if (row.get('pending_rebuild') is not target or target.get('cancelled')
+                                    or row.get('cancelled') or current_revision != target.get('applied_revision')):
+                                continue
+                            target.update(ready=True, is_candidate=False, state='ready')
+                            target['build_stage'] = 'active'
+                            target['updated_at'] = time.time()
+                            old = {k: row.get(k) for k in ('db', 'engine_id', 'source_id', 'source')}
+                            owner.setdefault('retired', []).append(old)
+                            row.clear()
+                            row.update(target)
+                            row.pop('pending_rebuild', None)
+                            self.persist()
+                        continue
                     elif not target.get('starter_done') and target is row:
                         with self.state.activate(owner):
                             self.generation(row)
-                    if target is not row and target.get('ready'):
+                except (httpx.HTTPError, KeyError, ValueError, sqlite3.Error, OSError):
+                    if target is not row and target.get('build_stage') != 'building':
                         with self.mutex:
-                            if row.get('pending_rebuild') is not target or row.get('cancelled'):
-                                continue
-                            owner.setdefault('retired', []).append(dict(
-                                db=row.get('db'), engine_id=row.get('engine_id'), source_id=row.get('source_id') or row.get('source')))
-                            row.clear()
-                            row.update(target, updated_at=time.time())
-                            self.persist()
-                except (httpx.HTTPError, KeyError, ValueError):
+                            if row.get('pending_rebuild') is target and not target.get('cancelled'):
+                                target.update(error='description catch-up failed', error_code='build_error',
+                                              ready=False, build_stage='failed')
+                                self.persist()
                     continue
             for old in retired:
-                if not old.get('source_id') or self.pins.get(old.get('engine_id')):
-                    continue
+                with self.mutex:
+                    if not old.get('source_id') or self.pins.get(old.get('engine_id')):
+                        continue
                 with self._session_lock((kind, owner_id, old['source_id'])):
                     if old not in owner['retired']:
                         continue

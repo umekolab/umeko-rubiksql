@@ -207,7 +207,8 @@ class ToolRunner:
                  catalog_column_characters: int = DEFAULT_CATALOG_COLUMN_CHARACTERS,
                  tool_result_directory=None, tool_result_run_id: str = "",
                  python_workspace=None, on_python_export: Callable | None = None, documents=None,
-                 mode: str | None = None, run_rules: list[dict[str, Any]] | None = None) -> None:
+                 mode: str | None = None, run_rules: list[dict[str, Any]] | None = None,
+                 run_descriptions: list[dict[str, Any]] | None = None) -> None:
         self.scope, self._embed = scope, embed
         #: 提问人的规则归属键：检索只看得到这个人保存的规则和数据源本身的规则
         self.owner = owner
@@ -218,6 +219,7 @@ class ToolRunner:
         self.documents = documents
         self.mode = mode
         self.run_rules = list(run_rules or [])
+        self.run_descriptions = list(run_descriptions or [])
         from ..documents.tools import DocumentCitationNumbers, SqlEntityEvidence
         self.document_entities = SqlEntityEvidence()
         self.used_documents = {}
@@ -380,7 +382,7 @@ class ToolRunner:
 
         from .facts import CURRENT
         facts = CURRENT.get()
-        with bind_source(source, self.embed, self.owner), facts.span("retrieval", operation="trigger_rules", source_id=source.id) if facts else nullcontext():
+        with bind_source(source, self.embed, self.owner, self.run_descriptions), facts.span("retrieval", operation="trigger_rules", source_id=source.id) if facts else nullcontext():
             result = await self.threads.run(main_tools.match_rule_triggers, source.id, text, exclude_ids, self._session(source.id))
             self._remember_retrieved_tables(source, result)
             return result
@@ -1165,7 +1167,7 @@ class ToolRunner:
                     # Advisory probes and the real cursor start together only
                     # when a source execution is needed. Reuse issues neither.
                     size_task = asyncio.create_task(self.size_probe.before_sql(source, sql, dialect, probe_execute))
-                with bind_source(source, self.embed, self.owner):
+                with bind_source(source, self.embed, self.owner, self.run_descriptions):
                     if name in KNOWLEDGE_TOOLS:
                         options = None
                         if name == "get_db_info":
@@ -1504,6 +1506,24 @@ class ToolRunner:
                 return None
             source, table = matches[0]
             table_id = relation_id(table)
+            # Host-resolved run descriptions are authoritative for this run and
+            # may include an explicit empty value that clears baked metadata.
+            for raw in self.run_descriptions:
+                if not isinstance(raw, dict):
+                    continue
+                if (raw.get("source_id") or raw.get("logical_source_id")) not in (None, source.id):
+                    continue
+                raw_table = raw.get("table_name", raw.get("table"))
+                raw_column = raw.get("column_name", raw.get("column"))
+                if str(raw_table) not in (table_id, table.name, source.relation_name(table)):
+                    continue
+                if kind == "column" and str(raw_column or "") != str(column or ""):
+                    continue
+                if kind == "table" and raw_column not in (None, ""):
+                    continue
+                return {"source_id": source.id, "kind": kind, "table": table_id,
+                        "column": column, "current": raw.get("content", ""),
+                        "description": description}
             entity = source.ws.entities.Table if kind == "table" else source.ws.entities.Column
             where = {"name": {"$eq": table_id}} if kind == "table" else {
                 "table_name": {"$eq": table_id}, "name": {"$eq": column}}

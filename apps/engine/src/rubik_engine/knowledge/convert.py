@@ -49,6 +49,7 @@ _CONVERSION_SOURCE_TEXT: ContextVar[str | None] = ContextVar("knowledge_conversi
 DESCRIPTION_HEADERS = ["original_column_name", "column_name", "column_description", "data_format", "value_description", "table_description"]
 _DESCRIPTION_KEYS = ("table", "column", "description", "data_format", "value_description", "table_description")
 _RULE_OUTPUT_KEYS = ("title", "desc", "tags", "triggers", "scope", "example")
+_RULE_OUTPUT_KEYS_WITH_DISPLAY = (*_RULE_OUTPUT_KEYS, "display_title")
 #: 表名里不允许出现的文件名非法字符（写出 <表名>.csv 前先拒绝，而不是让写盘失败）。
 _ILLEGAL_TABLE_CHARS = frozenset('<>:"|?*\\/')
 
@@ -252,7 +253,7 @@ def _validate_item(item: dict, index: int, name: str, allowed: tuple[str, ...], 
             raise Unprocessable(f"模型输出的字段名无法在原文中核对（{name}）\n{reason}")
         table = str(item.get("table") or "")
         _table_segment(table, name, loc=("$", index, "table"))
-    elif allowed == _RULE_OUTPUT_KEYS:
+    elif allowed in (_RULE_OUTPUT_KEYS, _RULE_OUTPUT_KEYS_WITH_DISPLAY):
         _rule_title(item.get("title"), loc=("$", index, "title"))
         for field_name in ("tags", "triggers"):
             _string_list(item.get(field_name), field_name, name, loc=("$", index, field_name))
@@ -569,7 +570,7 @@ def _descriptions_outputs(file_names: dict[str, str], file_rows: dict[str, list[
     return outputs
 
 
-def _merge_rules(name: str, items: list[dict], warnings: list[str]) -> list[dict]:
+def _merge_rules(name: str, items: list[dict], warnings: list[str], *, preserve_display_title: bool = False) -> list[dict]:
     out: list[dict] = []
     used: set[str] = set()
     for item in items:
@@ -584,9 +585,9 @@ def _merge_rules(name: str, items: list[dict], warnings: list[str]) -> list[dict
         # Scope is chosen by the model from the source, never rewritten here.
         scope = _as_str(item.get("scope"))
         if scope not in RULE_SCOPES:
-            _validate_item(item, len(out), name, _RULE_OUTPUT_KEYS)
-        out.append(
-            {
+            _validate_item(item, len(out), name,
+                           _RULE_OUTPUT_KEYS_WITH_DISPLAY if preserve_display_title else _RULE_OUTPUT_KEYS)
+        merged = {
                 "title": candidate,
                 "desc": _as_str(item.get("desc")),
                 "tags": _string_list(item.get("tags"), "tags", name),
@@ -594,7 +595,9 @@ def _merge_rules(name: str, items: list[dict], warnings: list[str]) -> list[dict
                 "scope": scope,
                 "example": _as_str(item.get("example")),
             }
-        )
+        if preserve_display_title and _as_str(item.get("display_title")):
+            merged["display_title"] = _as_str(item.get("display_title"))
+        out.append(merged)
     if not out:
         raise Unprocessable(_nothing_converted(name, warnings))
     return out
@@ -686,7 +689,7 @@ async def _collect(
     return [item for part in results for item in part]
 
 
-async def convert_upload(kind: str, files: list[tuple[str, str | bytes]], client, progress: Progress | None = None, *, checkpoint=None, pause=None, reference_schema=None) -> Converted:
+async def convert_upload(kind: str, files: list[tuple[str, str | bytes]], client, progress: Progress | None = None, *, checkpoint=None, pause=None, reference_schema=None, preserve_display_title: bool = False) -> Converted:
     """把非标准资料转成标准格式。files 为 (文件名, 原文)，原文可以是已解码文本或原始字节；progress 供调用方查看进度。"""
     if kind not in ("descriptions", "rules"):
         raise Unprocessable("kind 必须是 descriptions / rules")
@@ -704,7 +707,12 @@ async def convert_upload(kind: str, files: list[tuple[str, str | bytes]], client
     async def _convert_one(name: str, data: str | bytes) -> tuple[str, list[dict]]:
         text = _read_source(name, data)
         if kind == "rules":
-            return text, await _collect(client, RULES_SYSTEM, name, _rules_payloads(name, text), _RULE_OUTPUT_KEYS, window, warnings, progress, checkpoint)
+            allowed = _RULE_OUTPUT_KEYS_WITH_DISPLAY if preserve_display_title else _RULE_OUTPUT_KEYS
+            system = RULES_SYSTEM
+            if preserve_display_title:
+                system += ("\n- 可选 display_title：原文有明确的中文或用户语言标题时原样保留。"
+                           "title 仍必须是 ASCII 小写下划线键，display_title 不能替代 title。")
+            return text, await _collect(client, system, name, _rules_payloads(name, text), allowed, window, warnings, progress, checkpoint)
         # 说明类：同一文件内各段顺序处理，跨段延续表名——第 2 段起带上一段输出里最后一个非空 table。
         head = "\n".join(text.split("\n")[:_HEAD_LINES])
         items: list[dict] = []
@@ -751,7 +759,7 @@ async def convert_upload(kind: str, files: list[tuple[str, str | bytes]], client
     if kind == "descriptions":
         outputs.extend(_descriptions_outputs(file_names, file_rows))
     else:
-        rules = _merge_rules(files[0][0], rule_items, warnings)
+        rules = _merge_rules(files[0][0], rule_items, warnings, preserve_display_title=preserve_display_title)
         if reference_schema is not None:
             from .safety import filter_import_items
             rules, notes = filter_import_items(reference_schema, rules)

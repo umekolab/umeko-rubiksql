@@ -592,16 +592,18 @@ class UserRules:
                        if description_target(row.get("tags"))), key=lambda item: (item["owner_key"], item["title"]))
 
     def save_description(self, owner: Any, source_id: str, kind: str, table: str, column: str | None, desc: Any, *, origin: str | None = None,
-                         safety_resolution: str | None = None, applicability: dict[str, str] | None = None, chat_model_id: str | None = None, table_policies: dict[str, Any] | None = None) -> dict[str, Any]:
+                         safety_resolution: str | None = None, applicability: dict[str, str] | None = None, chat_model_id: str | None = None,
+                         table_policies: dict[str, Any] | None = None, skip_safety: bool = False) -> dict[str, Any]:
         owner, desc = _require_owner(owner), _desc(desc)
         target = _description_target(kind, table, column)
         tag = _description_tag(target)
         from .safety import check_write
         _, current_ws, _ = self._active(source_id)
         prior = next((row for row in self._owned(current_ws, source_id, owner) if tag in (row.get("tags") or [])), None)
-        safety = check_write(self, owner, [source_id], {**target, "desc": desc},
-                             exclude_titles=(prior["title"],) if prior else (), resolution=safety_resolution,
-                             applicability=applicability, chat_model_id=chat_model_id, table_policies=table_policies)
+        safety = {} if skip_safety else check_write(
+            self, owner, [source_id], {**target, "desc": desc},
+            exclude_titles=(prior["title"],) if prior else (), resolution=safety_resolution,
+            applicability=applicability, chat_model_id=chat_model_id, table_policies=table_policies)
         desc = safety.get("proposed_desc", desc)
         with self._write_lock(source_id):
             _, ws, meta = self._active(source_id)
@@ -612,7 +614,8 @@ class UserRules:
             row = self._row(source_id, owner, title, desc, [], False, self._embed(meta), origin=origin or (rule_origin(existing.get("tags")) if existing else "hand"), extra_tags=existing.get("tags") or [] if existing else [], safety=safety)
             if tag not in row["tags"]:
                 row["tags"].append(tag)
-            self._apply_safety(owner, safety)
+            if safety:
+                self._apply_safety(owner, safety)
             ws.upsert_many(ws.entities.Rule, [row])
             return {**self._public_description(ws, source_id, row), "safety": safety}
 

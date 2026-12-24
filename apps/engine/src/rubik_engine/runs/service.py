@@ -132,6 +132,30 @@ class RunService:
                 break
         return output
 
+    @staticmethod
+    def _bounded_descriptions(descriptions: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        """Normalize host-resolved descriptions while retaining explicit clears."""
+        output = []
+        for raw in descriptions or []:
+            if not isinstance(raw, dict):
+                continue
+            table = raw.get("table_name", raw.get("table"))
+            if not isinstance(table, str) or not table.strip():
+                continue
+            item = {str(k): v for k, v in raw.items() if k in {
+                "logical_source_id", "source_id", "table_name", "table", "column_name", "column",
+                "content", "desc", "origin", "enabled", "revision"}}
+            item["table_name"] = table.strip()
+            column = item.get("column_name", item.get("column"))
+            item["column_name"] = column.strip() if isinstance(column, str) else ""
+            item["content"] = str(item.get("content", item.get("desc", "")) or "")[:4000]
+            if item.get("logical_source_id") is not None:
+                item["logical_source_id"] = str(item["logical_source_id"])
+            output.append(item)
+            if len(output) >= 200:
+                break
+        return output
+
     def _admit_document_bindings(self, bindings: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         """Resolve live container and collection revisions at run admission."""
         normalized = self._canonical_bindings(bindings)
@@ -177,7 +201,8 @@ class RunService:
 
     def _run_snapshot(self, *, mode: str, scope: list[str], pinned: dict[str, int] | None,
                       bindings: list[dict[str, Any]] | None, rules: list[dict[str, Any]] | None,
-                      session_key: str | None) -> dict[str, Any]:
+                      session_key: str | None, descriptions: list[dict[str, Any]] | None = None,
+                      description_revisions: dict[str, Any] | None = None) -> dict[str, Any]:
         source_versions = {str(key): value for key, value in (pinned or {}).items()}
         for source_id in scope:
             if source_id in source_versions:
@@ -190,11 +215,14 @@ class RunService:
             if isinstance(row, dict) and row.get("id") is not None:
                 rule_revisions[str(row["id"])] = row.get("revision")
         return {"mode": mode, "session_key": session_key, "source_versions": source_versions,
-                "document_bindings": self._canonical_bindings(bindings), "rule_revisions": rule_revisions}
+                "document_bindings": self._canonical_bindings(bindings), "rule_revisions": rule_revisions,
+                "run_descriptions": self._bounded_descriptions(descriptions),
+                "description_revisions": dict(description_revisions or {})}
 
     def _live_snapshot_matches(self, snapshot: dict[str, Any], *, mode: str, scope: list[str],
                                bindings: list[dict[str, Any]], rules: list[dict[str, Any]],
-                               session_key: str | None) -> bool:
+                               session_key: str | None, descriptions: list[dict[str, Any]] | None = None,
+                               description_revisions: dict[str, Any] | None = None) -> bool:
         if not isinstance(snapshot, dict):
             return False
         if snapshot.get("mode", mode) != mode or snapshot.get("session_key") != session_key:
@@ -207,7 +235,8 @@ class RunService:
         if live_bindings != expected_bindings:
             return False
         expected = self._run_snapshot(mode=mode, scope=scope, pinned=snapshot.get("source_versions"),
-                                      bindings=live_bindings, rules=rules, session_key=session_key)
+                                      bindings=live_bindings, rules=rules, session_key=session_key,
+                                      descriptions=descriptions, description_revisions=description_revisions)
         saved_sources = snapshot.get("source_versions", {})
         if saved_sources:
             for source_id, version in saved_sources.items():
@@ -215,7 +244,9 @@ class RunService:
                 if row is None or row["active_version"] != version:
                     return False
         return (self._canonical_bindings(snapshot.get("document_bindings")) == expected["document_bindings"]
-                and snapshot.get("rule_revisions", {}) == expected["rule_revisions"])
+                and snapshot.get("rule_revisions", {}) == expected["rule_revisions"]
+                and self._bounded_descriptions(snapshot.get("run_descriptions")) == expected["run_descriptions"]
+                and snapshot.get("description_revisions", {}) == expected["description_revisions"])
 
     def diagnosis_summary(self, run_id: str) -> dict[str, Any]:
         from .diagnosis import diagnosis_summary
@@ -664,7 +695,7 @@ class RunService:
         # The web recalculates access before every attempt. Never return the
         # earlier run id to a retry with a different owner or permission scope.
         fields = ("project_id", "source_ids", "allow_cross_project_sources", "owner_key", "conversation_key", "table_policy", "collection_policy",
-                  "resume_run_id", "restart_interrupted", "answer", "chat_model_id", "mode", "document_bindings", "run_rules", "session_key")
+                  "resume_run_id", "restart_interrupted", "answer", "chat_model_id", "mode", "document_bindings", "run_rules", "run_descriptions", "description_revisions", "session_key")
         identity = {field: body[field] for field in fields if body.get(field) is not None}
         with self._creation_lock:
             existing = self.db.one("SELECT id, scope_json FROM runs WHERE client_ref=? AND json_extract(scope_json,'$.request_key')=?", (client_ref, key))
@@ -750,6 +781,8 @@ class RunService:
                           request_key=body.get("request_key"), request_identity=request_identity,
                           mode=mode or ("tables" if not body.get("document_bindings") else "mixed"),
                           document_bindings=body.get("document_bindings") or [], run_rules=body.get("run_rules") or [],
+                          run_descriptions=body.get("run_descriptions") or [],
+                          description_revisions=body.get("description_revisions") or {},
                           session_key=body.get("session_key"))
         try:
             from .diagnosis_context import record_source_context
@@ -800,16 +833,22 @@ class RunService:
         requested_rules = body.get("run_rules")
         if requested_rules is not None and self._bounded_rules(requested_rules) != parent_scope.get("run_rules", []):
             raise Conflict("运行规则已变化，不能续跑", code="snapshot_changed")
+        requested_descriptions = body.get("run_descriptions")
+        if requested_descriptions is not None and self._bounded_descriptions(requested_descriptions) != parent_scope.get("run_descriptions", []):
+            raise Conflict("运行描述已变化，不能续跑", code="snapshot_changed")
         snapshot = parent_scope.get("run_snapshot") or self._run_snapshot(
             mode=parent_scope.get("mode", "tables"), scope=parent_scope.get("source_ids", []),
             pinned=loads(parent["knowledge_json"], None),
             bindings=parent_scope.get("document_bindings", []), rules=parent_scope.get("run_rules", []),
-            session_key=stored_session)
+            session_key=stored_session, descriptions=parent_scope.get("run_descriptions", []),
+            description_revisions=parent_scope.get("description_revisions", {}))
         if not self._live_snapshot_matches(snapshot, mode=parent_scope.get("mode", "tables"),
                                            scope=parent_scope.get("source_ids", []),
                                            bindings=parent_scope.get("document_bindings", []),
                                            rules=parent_scope.get("run_rules", []),
-                                           session_key=stored_session):
+                                           session_key=stored_session,
+                                           descriptions=parent_scope.get("run_descriptions", []),
+                                           description_revisions=parent_scope.get("description_revisions", {})):
             raise Conflict("文档或规则范围已变化，不能续跑", code="snapshot_changed")
         # 续跑带来的策略覆盖父 run 的（权限可能在等待期间变了）；缺省沿用父 run 的
         policy = parse_policies(body["table_policy"]) if "table_policy" in body and body["table_policy"] is not None else parse_policies(parent_scope.get("table_policy"))
@@ -835,7 +874,7 @@ class RunService:
         self.db.execute("UPDATE runs SET status = 'resumed', finished_at = COALESCE(finished_at, ?) WHERE id = ?", (now_iso(), parent_id))
         return run
 
-    def _start(self, *, project_id: str, scope: list[str], chat_model_id: str, question: str, history: list, client_ref: str | None, parent: str | None, resume_answer: dict | None, table_policy: dict[str, TablePolicy] | None = None, followups: bool = True, chart: bool = True, pinned: dict[str, int] | None = None, owner: str = "", proposals: bool = True, diagnostics: bool = False, conversation_key: str = "", previous_run_ids: list[str] | None = None, collection_policy: dict[str, Any] | None = None, pasted_blocks: list[dict[str, str]] | None = None, request_key: str | None = None, request_identity: dict[str, Any] | None = None, mode: str = "tables", document_bindings: list[dict[str, Any]] | None = None, run_rules: list[dict[str, Any]] | None = None, session_key: str | None = None) -> dict[str, Any]:
+    def _start(self, *, project_id: str, scope: list[str], chat_model_id: str, question: str, history: list, client_ref: str | None, parent: str | None, resume_answer: dict | None, table_policy: dict[str, TablePolicy] | None = None, followups: bool = True, chart: bool = True, pinned: dict[str, int] | None = None, owner: str = "", proposals: bool = True, diagnostics: bool = False, conversation_key: str = "", previous_run_ids: list[str] | None = None, collection_policy: dict[str, Any] | None = None, pasted_blocks: list[dict[str, str]] | None = None, request_key: str | None = None, request_identity: dict[str, Any] | None = None, mode: str = "tables", document_bindings: list[dict[str, Any]] | None = None, run_rules: list[dict[str, Any]] | None = None, run_descriptions: list[dict[str, Any]] | None = None, description_revisions: dict[str, Any] | None = None, session_key: str | None = None) -> dict[str, Any]:
         with self._lock:
             running = sum(1 for t in self._tasks.values() if not t.done()) + self._starting_runs
             if running >= self.settings.max_concurrent_runs:
@@ -853,12 +892,16 @@ class RunService:
                         Scope([]), document_bindings=document_bindings, mode=mode).has_documents:
                     raise Unprocessable("没有可访问的文档", code="no_documents")
             run_rules = self._bounded_rules(run_rules)
+            run_descriptions = self._bounded_descriptions(run_descriptions)
             run_snapshot = self._run_snapshot(mode=mode, scope=scope, pinned=pinned,
                                               bindings=document_bindings, rules=run_rules,
-                                              session_key=session_key)
+                                              session_key=session_key, descriptions=run_descriptions,
+                                              description_revisions=description_revisions)
             scope_json: dict[str, Any] = {"source_ids": scope, "followups": followups, "chart": chart, "diagnostics": diagnostics,
                                          "mode": mode, "document_bindings": document_bindings,
                                          "run_rules": run_rules,
+                                         "run_descriptions": run_descriptions,
+                                         "description_revisions": dict(description_revisions or {}),
                                          "run_snapshot": run_snapshot,
                                          **({"session_key": session_key} if session_key else {})}
             if request_key:
@@ -890,7 +933,7 @@ class RunService:
             )
             with self._lock:
                 loop = self._loop or asyncio.get_running_loop()
-                coro = self._execute(run_id, scope, chat_model_id, question, history, parent, resume_answer, table_policy, followups, pinned, chart, owner, proposals, diagnostics, mode=mode, document_bindings=document_bindings, run_rules=run_rules)
+                coro = self._execute(run_id, scope, chat_model_id, question, history, parent, resume_answer, table_policy, followups, pinned, chart, owner, proposals, diagnostics, mode=mode, document_bindings=document_bindings, run_rules=run_rules, run_descriptions=run_descriptions, description_revisions=description_revisions)
                 try:
                     asyncio.get_running_loop()
                     task = loop.create_task(coro)
@@ -1158,7 +1201,7 @@ class RunService:
                           if (row := self.db.one("SELECT active_version FROM sources WHERE id=?", (sid,))) is not None}
         return active, embed_client, pinned, self.models.chat_client(chat_model_id), self.models.get_chat(chat_model_id).model
 
-    async def _execute(self, run_id: str, scope_ids: list[str], chat_model_id: str, question: str, history: list, parent: str | None, resume_answer: dict | None, table_policy: dict[str, TablePolicy] | None = None, followups: bool = True, pinned: dict[str, int] | None = None, chart: bool = True, owner: str = "", proposals: bool = True, diagnostics: bool = False, *, mode: str = "tables", document_bindings: list[dict[str, Any]] | None = None, run_rules: list[dict[str, Any]] | None = None) -> None:
+    async def _execute(self, run_id: str, scope_ids: list[str], chat_model_id: str, question: str, history: list, parent: str | None, resume_answer: dict | None, table_policy: dict[str, TablePolicy] | None = None, followups: bool = True, pinned: dict[str, int] | None = None, chart: bool = True, owner: str = "", proposals: bool = True, diagnostics: bool = False, *, mode: str = "tables", document_bindings: list[dict[str, Any]] | None = None, run_rules: list[dict[str, Any]] | None = None, run_descriptions: list[dict[str, Any]] | None = None, description_revisions: dict[str, Any] | None = None) -> None:
         # The Future returned by run_coroutine_threadsafe becomes cancelled
         # before coroutine cleanup finishes. Retain the actual task so a purge
         # can await SQL cursor and workspace disposal.
@@ -1240,7 +1283,8 @@ class RunService:
             held_snapshot_ok = await self._storage(self._live_snapshot_matches,
                 stored_identity.get("run_snapshot", {}), mode=mode, scope=scope_ids,
                 bindings=document_bindings or [], rules=run_rules or [],
-                session_key=stored_identity.get("session_key"))
+                session_key=stored_identity.get("session_key"), descriptions=run_descriptions or [],
+                description_revisions=description_revisions or {})
             if not held_snapshot_ok:
                 if held is not None:
                     await self._storage(held[0].close)
@@ -1311,7 +1355,7 @@ class RunService:
                                     tool_result_directory=self.settings.data_dir / "tool-results",
                                     tool_result_run_id=loads(run_scope["scope_json"], {}).get("tool_result_run_id", run_id),
                                     python_workspace=InputAccessPythonWorkspace(self.settings.python_workspace_config),
-                                    mode=mode, run_rules=run_rules or [])
+                                    mode=mode, run_rules=run_rules or [], run_descriptions=run_descriptions or [])
             else:
                 runner._embed = question_embedding(embed_client, self.settings.query_embed_timeout_s)
             # Clarification restoration and freshly opened runners use the
@@ -1319,6 +1363,7 @@ class RunService:
             runner.run_mode = mode
             runner.mode = mode
             runner.run_rules = list(run_rules or [])
+            runner.run_descriptions = list(run_descriptions or [])
             runner.result_pages.pasted_file_settings = self.settings
             current_run = await self._storage(self.db.one, "SELECT project_id,scope_json FROM runs WHERE id=?", (run_id,))
             current_identity = loads(current_run["scope_json"], {})

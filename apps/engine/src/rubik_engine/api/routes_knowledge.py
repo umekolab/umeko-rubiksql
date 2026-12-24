@@ -99,6 +99,9 @@ class LearnIn(BaseModel):
 
 
 class DescriptionIn(SafetyIn):
+    # Trusted bridge rebuild catch-up already resolved applicability. This flag
+    # is intentionally limited to descriptions and keeps that path zero-LLM.
+    skip_safety: bool = False
     origin: Literal["auto", "confirmed", "hand"] | None = None
     owner_key: str
     source_id: str
@@ -279,7 +282,9 @@ def list_source_user_descriptions(source_id: str, svc: Services = Depends(servic
 
 @router.put("/user-descriptions")
 async def save_user_description(body: DescriptionIn, svc: Services = Depends(services)) -> dict:
-    return await asyncio.to_thread(svc.user_rules.save_description, body.owner_key, body.source_id, body.kind, body.table, body.column, body.desc, origin=body.origin, **_safety(body))
+    safety = _safety(body)
+    return await asyncio.to_thread(svc.user_rules.save_description, body.owner_key, body.source_id, body.kind, body.table, body.column, body.desc,
+                                   origin=body.origin, skip_safety=body.skip_safety, **safety)
 
 
 @router.delete("/user-descriptions")

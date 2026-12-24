@@ -154,6 +154,24 @@ def _run_rules_context(runner) -> str:
     return "\n".join(lines) if len(lines) > 2 else ""
 
 
+def _run_descriptions_context(runner) -> str:
+    rows = getattr(runner, "run_descriptions", None) or []
+    if not rows:
+        return ""
+    lines = ["<active_run_descriptions>",
+             "These host-selected descriptions are authoritative for this run, including explicit cleared values."]
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        source = str(row.get("logical_source_id", row.get("source_id") or "all sources"))
+        table = str(row.get("table_name", row.get("table") or ""))
+        column = row.get("column_name", row.get("column"))
+        target = f"{table}.{column}" if column else table
+        lines.append(f"source={source} target={target}\n{str(row.get('content', row.get('desc', '')))}")
+    lines.append("</active_run_descriptions>")
+    return "\n".join(lines) if len(lines) > 2 else ""
+
+
 async def build_context(scope: Scope, question: str, runner, injected: dict[str, set[str]], *, bound: bool = True,
                         mode: str | None = None) -> str:
     if mode == "documents":
@@ -167,6 +185,9 @@ async def build_context(scope: Scope, question: str, runner, injected: dict[str,
         rules = _run_rules_context(runner)
         if rules:
             parts.append(rules)
+        descriptions = _run_descriptions_context(runner)
+        if descriptions:
+            parts.append(descriptions)
         text = "\n".join(parts)
         return inline_input(runner.result_pages, "document_context", text) if bound else text
     sources = [_source_entry(s) for s in scope.sources]
@@ -190,5 +211,8 @@ async def build_context(scope: Scope, question: str, runner, injected: dict[str,
     rules = _run_rules_context(runner)
     if rules:
         parts.append(rules)
+    descriptions = _run_descriptions_context(runner)
+    if descriptions:
+        parts.append(descriptions)
     text = "\n".join(parts)
     return inline_input(runner.result_pages, "source_context", text) if bound else text

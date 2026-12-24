@@ -86,6 +86,8 @@ class RunIn(BaseModel):
     mode: Literal["tables", "documents", "mixed"] | None = None
     document_bindings: list[dict[str, Any]] = Field(default_factory=list)
     run_rules: list[dict[str, Any]] = Field(default_factory=list)
+    run_descriptions: list[dict[str, Any]] = Field(default_factory=list)
+    description_revisions: dict[str, Any] = Field(default_factory=dict)
     session_key: str | None = None
 
 

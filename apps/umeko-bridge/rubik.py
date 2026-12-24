@@ -1131,11 +1131,28 @@ class Bridge(AdminMixin, QueryMixin):
             chat_model_id = (row.get('chat_model_id') or self.active_chat_model_id()) if profile else None
             if profile and self.strict_source_chat_model and not chat_model_id:
                 raise RuntimeError('source chat model is not rebound')
+            build_options = {'allowlist':[],'profile_columns':profile,
+                             'chat_model_id':chat_model_id}
+            # Scope-owned descriptions are submitted as inline canonical
+            # metadata.  The helper filters dropped columns against this exact
+            # SQLite schema before the engine starts, so reconciliation never
+            # invokes a model merely to rename stale columns.
+            unmatched = []
+            if row.get('owner_kind') and row.get('owner_id'):
+                from scope_admin import _description_documents
+                metadata, unmatched = _description_documents(
+                    self.root, row['owner_kind'], row['owner_id'], row['source_id'], schema)
+                if metadata['tables']:
+                    build_options['metadata'] = metadata
+                row['baked_descriptions'] = [
+                    dict(table_name=t['relation'], column_name=column)
+                    for t in metadata['tables']
+                    for column in ([''] if t.get('description') else []) +
+                                  [c['name'] for c in t['columns']]]
             # SQLite paths are immutable. Keep a logical ID across physical versions.
             job = self.submit_build('/sources', dict(project_id=row.get('project_id') or self.state['project'],
                 kind='sqlite',name=row['name'],connection={'path':str(sqlite)},
-                options={'allowlist':[],'profile_columns':profile,
-                         'chat_model_id':chat_model_id}))
+                options=build_options))
             sid = job['source']['id']
             with self.mutex:
                 cancelled = row.get('cancelled')
@@ -1144,6 +1161,9 @@ class Bridge(AdminMixin, QueryMixin):
                            chat_model_id=chat_model_id,
                            converting=False, progress_pct=max(row['progress_pct'],30),
                            import_seconds=seconds)
+                    if unmatched:
+                        from scope_admin import _record_unmatched
+                        _record_unmatched(self.root, sid, unmatched)
                     self.persist()
             if cancelled:
                 self._purge_version(dict(engine_id=sid, db=row['db']), True)
@@ -1365,8 +1385,16 @@ class Bridge(AdminMixin, QueryMixin):
         pct = 30 + int(69*max(0,min(100,float(job.get('progress') or 0)))/100)
         update = dict(phase=job.get('phase'),progress_pct=max(row['progress_pct'],pct))
         if status=='done':
-            update.update(ready=True,progress_pct=100,state='ready',updated_at=time.time(),
-                          profiled=row.get('profile_columns', True),timings=job.get('stage_timings'))
+            if row.get('is_candidate'):
+                # Blue/green candidates are deliberately not queryable until
+                # canonical descriptions have caught up and the swap commits.
+                update.update(ready=False, progress_pct=100,
+                              state='rebuilding', build_stage='applying_descriptions',
+                              updated_at=time.time(),
+                              profiled=row.get('profile_columns', True),timings=job.get('stage_timings'))
+            else:
+                update.update(ready=True,progress_pct=100,state='ready',updated_at=time.time(),
+                              profiled=row.get('profile_columns', True),timings=job.get('stage_timings'))
         elif status in ('failed','paused','cancelled'):
             n = row['retries'] + (status!='paused')
             if status=='paused' or (n<=3 and self.api(url+'/resume-state')['resumable']):
@@ -1423,6 +1451,9 @@ class Bridge(AdminMixin, QueryMixin):
 
     def background(self,switch=False):
         """Check outside the event loop while admission of other settings is paused."""
+        previews = sys.modules.get('knowledge_preview')
+        if previews and previews._TASKS:
+            return True
         if self.failed:
             return False
         if not self.available.is_set():

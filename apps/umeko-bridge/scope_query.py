@@ -145,8 +145,10 @@ class QueryMixin:
             item["collection_ids"].sort()
         return sorted(bindings.values(), key=lambda item: item["container_id"])
 
-    def _authorized_bindings(self, requested, *, row=None, sql_source=None, scope=None):
-        permitted = self._document_bindings(row=row, sql_source=sql_source, scope=scope)
+    def _authorized_bindings(self, requested, *, row=None, sql_source=None, scope=None,
+                             permitted=None):
+        permitted = permitted if permitted is not None else self._document_bindings(
+            row=row, sql_source=sql_source, scope=scope)
         if not requested:
             return permitted
         allowed = {str(item.get("container_id")): set(item.get("collection_ids") or ())
@@ -173,24 +175,72 @@ class QueryMixin:
             return False
         if descriptor.get("mode"):
             logical = descriptor.get("source_id")
-            bindings = ([] if descriptor["mode"] == "tables" else
-                        self._document_bindings(sql_source=logical or "__documents__",
-                                                scope=descriptor.get("requested_scope")))
+            source_snaps = [s for s in (descriptor.get("sources") or [])
+                            if isinstance(s, dict) and s.get("engine_id")]
+            if descriptor["mode"] == "tables":
+                bindings = []
+            elif len(source_snaps) > 1:
+                visible = self._find_visible(scope=descriptor.get("requested_scope"))
+                allowed = []
+                for snap in source_snaps:
+                    allowed.extend(self._document_bindings(
+                        sql_source=snap.get("source_id") or snap.get("engine_id"),
+                        scope=descriptor.get("requested_scope")))
+                if descriptor["mode"] == "mixed":
+                    allowed.extend(self._document_bindings(sql_source="__documents__",
+                                                           scope=descriptor.get("requested_scope")))
+                merged = {}
+                for item in allowed:
+                    current = merged.setdefault(item["container_id"],
+                        {"container_id": item["container_id"], "collection_ids": [],
+                         "revision": item.get("revision", 1)})
+                    for cid in item.get("collection_ids", []):
+                        if cid not in current["collection_ids"]:
+                            current["collection_ids"].append(cid)
+                    current["revision"] = max(current["revision"], item.get("revision", 1))
+                bindings = sorted(merged.values(), key=lambda item: item["container_id"])
+            else:
+                bindings = self._document_bindings(sql_source=logical or "__documents__",
+                                                   scope=descriptor.get("requested_scope"))
             if bindings != descriptor.get("document_bindings", []):
                 return False
-            current = self._resolved_rules({"source_id": logical})
+            if source_snaps:
+                visible = self._find_visible(scope=descriptor.get("requested_scope"))
+                for snap in source_snaps:
+                    if not any(r.get("source_id") == snap.get("source_id") and
+                               r.get("engine_id") == snap.get("engine_id") and
+                               r.get("scope") == snap.get("scope") and
+                               r.get("scope_id") == snap.get("scope_id") and
+                               r.get("ready") for r in visible):
+                        return False
+                current = self._resolved_rules_for_rows([r for r in visible
+                    if any(r.get("source_id") == s.get("source_id") and
+                          r.get("engine_id") == s.get("engine_id") for s in source_snaps)])
+            else:
+                current = self._resolved_rules({"source_id": logical})
             revisions = [{"id": rule["id"], "revision": rule["revision"]} for rule in current]
             if revisions != descriptor.get("rule_revisions", []):
                 return False
+            current_desc = self._resolved_descriptions_for_rows(
+                [r for r in self._find_visible(scope=descriptor.get("requested_scope"))
+                 if not source_snaps or any(r.get("source_id") == s.get("source_id")
+                                            for s in source_snaps)])
+            expected_desc = descriptor.get("description_revisions", {}) or {}
+            actual_desc = {str(item.get("id")): item.get("revision") for item in current_desc
+                           if item.get("id")}
+            if actual_desc != expected_desc:
+                return False
         return True
 
-    def _resolved_rules(self, row):
+    def _resolved_rules(self, row, *, selected=None):
         """Select rules only from the caller and its registered read scopes."""
         if not (self.root / "knowledge.sqlite3").is_file():
             return []
         from knowledge_store import list_rules
         owners = self._knowledge_owners()
-        selected = {row.get("logical_source_id") or row.get("source_id")}
+        multi = selected is not None
+        if not multi:
+            selected = {row.get("logical_source_id") or row.get("source_id")}
         result = []
         for kind, oid, rank in owners:
             if not oid:
@@ -215,6 +265,8 @@ class QueryMixin:
             if not key:
                 unkeyed.append(item)
                 continue
+            if multi:
+                key = (item.get("logical_source_id") or "__scope__", key)
             old = winners.get(key)
             if old is None or (item["_specificity"], item["_owner_rank"]) > (old["_specificity"], old["_owner_rank"]):
                 winners[key] = item
@@ -317,6 +369,168 @@ class QueryMixin:
         return (None, {"error_code": "ambiguous_source",
                        "candidates": [self._candidate(r) for r in rows]}) if rows else (None, None)
 
+    def _resolve_many(self, source=None, sources=None, selection=None, *, scope=None,
+                      run_id=None):
+        """Resolve a v0.4 source selection without dropping an entry.
+
+        The returned rows are detached snapshots.  A logical source may have
+        more than one visible representation during a blue/green swap, so
+        deduplication is by logical source id first and by engine id later.
+        """
+        if source is not None and (sources is not None or selection is not None):
+            return [], {"error_code": "invalid_selection"}
+        if sources is not None and selection is not None:
+            return [], {"error_code": "invalid_selection"}
+        if sources is not None and not isinstance(sources, list):
+            return [], {"error_code": "invalid_selection"}
+        if sources == []:
+            return [], {"error_code": "invalid_selection"}
+        if selection is not None and selection != "all_ready":
+            return [], {"error_code": "invalid_selection"}
+
+        # A clarification resumes the exact immutable set captured by the
+        # original run.  Validation happens before this helper is called.
+        descriptor = self.state.get("runs", {}).get(run_id) if run_id else None
+        if isinstance(descriptor, dict) and descriptor.get("sources"):
+            # Document-only runs have no engine source to re-resolve.  Keep
+            # their legacy binding-based resume path below.
+            if not any(isinstance(item, dict) and item.get("engine_id")
+                       for item in descriptor.get("sources", [])):
+                item, ambiguity = self._resolve_row(source, scope=scope, run_id=run_id)
+                return ([] if item is None else [item]), ambiguity
+            rows = []
+            visible = self._find_visible(scope=scope)
+            for snap in descriptor["sources"]:
+                if not isinstance(snap, dict):
+                    return [], {"error_code": "snapshot_changed"}
+                matches = [r for r in visible
+                           if r.get("source_id") == snap.get("source_id")
+                           and r.get("engine_id") == snap.get("engine_id")
+                           and r.get("scope") == snap.get("scope")
+                           and r.get("scope_id") == snap.get("scope_id")]
+                if len(matches) != 1 or not matches[0].get("ready"):
+                    return [], {"error_code": "snapshot_changed"}
+                rows.append(matches[0])
+            return rows, None
+
+        if sources is not None:
+            rows = []
+            seen = set()
+            for value in sources:
+                if not isinstance(value, str) or not value:
+                    return [], {"error_code": "invalid_selection"}
+                item, ambiguity = self._resolve_row(value, scope=scope)
+                if ambiguity:
+                    return [], ambiguity
+                if item is None:
+                    return [], {"error_code": "source_not_found", "source": value}
+                logical = item.get("source_id") or item.get("engine_id") or item.get("source")
+                if logical in seen:
+                    continue
+                seen.add(logical)
+                rows.append(item)
+        elif selection == "all_ready":
+            rows = [r for r in self._find_visible(scope=scope)
+                    if not r.get("is_document") and r.get("ready") and not r.get("error")]
+            # Keep the order in which sources are exposed, while preventing a
+            # blue/green duplicate from consuming the source budget twice.
+            unique, seen = [], set()
+            for item in rows:
+                logical = item.get("source_id") or item.get("engine_id")
+                if logical not in seen:
+                    seen.add(logical)
+                    unique.append(item)
+            rows = unique
+            table_count = sum(len(r.get("tables") or ()) for r in rows)
+            if len(rows) > 8 or table_count > 200:
+                return [], {"error_code": "too_many_sources", "source_count": len(rows),
+                            "table_count": table_count, "max_sources": 8,
+                            "max_tables": 200}
+        else:
+            item, ambiguity = self._resolve_row(source, scope=scope, run_id=run_id)
+            if ambiguity:
+                return [], ambiguity
+            rows = [] if item is None else [item]
+
+        if not rows:
+            return [], None
+        for item in rows:
+            if item.get("is_document"):
+                continue
+            if not item.get("ready"):
+                return [], {"error_code": "source_not_ready", "source": item.get("source_id")}
+        return [dict(item) for item in rows], None
+
+    def _resolved_rules_for_rows(self, rows):
+        if len(rows) == 1:
+            return self._resolved_rules(rows[0])
+        return self._resolved_rules({}, selected={r.get("source_id") for r in rows})
+
+    def _resolved_descriptions_for_rows(self, rows):
+        try:
+            from knowledge_store import list_descriptions
+        except ImportError:
+            return []
+        result = []
+        owners = self._knowledge_owners()
+        selected = {r.get("source_id") or r.get("engine_id") for r in rows}
+        physical = {r.get("source_id") or r.get("engine_id"): r.get("engine_id") for r in rows}
+        for kind, owner, rank in owners:
+            for item in list_descriptions(self.root, kind, owner):
+                logical = item.get("logical_source_id")
+                if logical not in selected:
+                    continue
+                value = dict(item)
+                # Keep both identities.  Bridge ownership uses logical IDs,
+                # while the engine workspace is keyed by its physical ID.
+                value.setdefault("source_id", physical.get(logical))
+                value["_owner_rank"] = rank
+                result.append(value)
+        # More specific owner wins for the same source/table/column.
+        winners = {}
+        for item in result:
+            key = (item.get("logical_source_id"), item.get("table_name"), item.get("column_name") or "")
+            old = winners.get(key)
+            if old is None or item.get("_owner_rank", 0) > old.get("_owner_rank", 0):
+                winners[key] = item
+        for item in winners.values():
+            item.pop("_owner_rank", None)
+        result = [item for item in winners.values()
+                  if bool(item.get("enabled", 1)) and
+                  not (item.get("projection_state") == "unmatched_column" and
+                       (item.get("projection") or {}).get("engine_id") == item["source_id"])]
+        # A rebuilt engine can still contain descriptions that were removed
+        # from the canonical store.  Emit explicit empty overlays for those
+        # baked entries so a delete clears the old E1 metadata on every run.
+        present = {(item.get("logical_source_id"), item.get("table_name"),
+                    item.get("column_name") or "") for item in result}
+        for row in rows:
+            logical = row.get("source_id") or row.get("engine_id")
+            physical_id = row.get("engine_id")
+            baked = row.get("baked_descriptions") or []
+            if not isinstance(baked, list):
+                continue
+            for old in baked:
+                if not isinstance(old, dict):
+                    continue
+                table = old.get("table_name") or old.get("table")
+                column = old.get("column_name") or old.get("column") or ""
+                key = (logical, table, column)
+                if not table or key in present:
+                    continue
+                result.append({"id": old.get("id") or
+                               "baked_description_%s_%s" % (table, column),
+                               "revision": old.get("revision", 0),
+                               "logical_source_id": logical,
+                               "source_id": physical_id,
+                               "table_name": table, "column_name": column,
+                               "content": "", "enabled": False,
+                               "origin": "run_tombstone"})
+                present.add(key)
+        for item in result:
+            item.setdefault("source_id", physical.get(item.get("logical_source_id")))
+        return result
+
     def listing(self):
         self.started.wait()
         if getattr(self, "failed", None):
@@ -344,12 +558,17 @@ class QueryMixin:
 
     def ask(self, question, source=None, run_id=None, folder=None, call=None, *, scope=None,
             export_dir=None, mode=None, document_bindings=None, run_rules=None,
-            session_key=None):
+            session_key=None, sources=None, selection=None):
         from rubik import START_ERROR, CLARIFY_ERROR, SOURCE_ERROR, ASK_ERROR
         started = time.perf_counter()
         self.started.wait()
         self.available.wait()
         row = sid = None
+        rows = []
+        pinned = []
+        resolved_bindings = document_bindings
+        resolved_rules = run_rules
+        resolved_descriptions = None
         output = {}
         with self.mutex:
             if self.failed or self.closing.is_set():
@@ -360,38 +579,79 @@ class QueryMixin:
                     scope = descriptor.get("requested_scope")
                 invalid_snapshot = bool(run_id and isinstance(descriptor, dict) and (
                     scope != descriptor.get("requested_scope") or not self._validate_run_snapshot(descriptor)))
-                row, ambiguity = (None, None) if invalid_snapshot else self._resolve_row(source, scope=scope, run_id=run_id)
+                rows, ambiguity = ([], None) if invalid_snapshot else self._resolve_many(
+                    source, sources, selection, scope=scope, run_id=run_id)
                 if invalid_snapshot:
                     output = dict(status=CLARIFY_ERROR, error_code="snapshot_changed")
-                elif (mode != "tables" and source is None and not run_id
+                elif ambiguity:
+                    code = ambiguity.get("error_code")
+                    if code == "invalid_selection":
+                        output = dict(status=SOURCE_ERROR, **ambiguity)
+                    elif code == "snapshot_changed":
+                        output = dict(status=CLARIFY_ERROR, **ambiguity)
+                    else:
+                        output = dict(status=SOURCE_ERROR, **ambiguity)
+                elif (mode != "tables" and source is None and sources is None and selection is None and not run_id
                       and not any(self._state(r) != "failed" for r in self._find_visible(scope=scope))
                       and (general := [d for d in self._visible_document_rows(scope) if not d["logical_source_id"]])):
-                    row = general[0]
+                    rows = [general[0]]
                     mode = "documents"
-                elif ambiguity:
-                    output = dict(status=SOURCE_ERROR, **ambiguity)
-                elif row is None:
+                elif not rows:
                     output = dict(status=CLARIFY_ERROR if run_id else SOURCE_ERROR)
-                if row is not None and not output:
+                if rows and not output:
+                    row = rows[0]
                     if row.get("is_document"):
                         mode = mode or "documents"
-                    elif mode is None and self._document_bindings(sql_source=row.get("source_id"), scope=scope):
-                        mode = "mixed"
-                    row = dict(row, requested_scope=scope)
-                if row is not None and not output and (row.get("is_document") or row.get("ready")):
-                    if row.get("is_document"):
-                        sid = None
-                    elif not row.get("engine_id"):
-                        output = dict(status=SOURCE_ERROR)
-                    else:
-                        sid = row["engine_id"]
-                    if output:
-                        pass
-                    elif sid is not None:
-                        self.pins[sid] = self.pins.get(sid, 0) + 1
-                elif row is not None and not output:
+                    elif mode is None:
+                        has_docs = any(self._document_bindings(
+                            sql_source=selected.get("source_id") or selected.get("engine_id"),
+                            scope=scope) for selected in rows)
+                        if has_docs:
+                            mode = "mixed"
+                    rows = [dict(r, requested_scope=scope) for r in rows]
+                    row = rows[0]
+                    # Snapshot all knowledge inputs while the same mutex also
+                    # protects source visibility and blue-green swaps.
+                    if resolved_rules is None:
+                        resolved_rules = self._resolved_rules_for_rows(rows)
+                    if mode in ("documents", "mixed"):
+                        if len(rows) > 1:
+                            allowed = []
+                            for selected in rows:
+                                allowed.extend(self._document_bindings(
+                                    sql_source=selected.get("source_id") or selected.get("engine_id"),
+                                    scope=scope))
+                            if mode == "mixed":
+                                allowed.extend(self._document_bindings(sql_source="__documents__", scope=scope))
+                            merged = {}
+                            for item in allowed:
+                                current = merged.setdefault(item["container_id"],
+                                    {"container_id": item["container_id"], "collection_ids": [],
+                                     "revision": item.get("revision", 1)})
+                                for cid in item.get("collection_ids", []):
+                                    if cid not in current["collection_ids"]:
+                                        current["collection_ids"].append(cid)
+                                current["revision"] = max(current["revision"], item.get("revision", 1))
+                            resolved_bindings = self._authorized_bindings(
+                                document_bindings or list(merged.values()),
+                                sql_source="__documents__", scope=scope,
+                                permitted=list(merged.values()))
+                        else:
+                            resolved_bindings = self._authorized_bindings(
+                                document_bindings,
+                                sql_source="__documents__" if mode == "documents" else
+                                (row.get("source_id") or row.get("engine_id")), scope=scope)
+                    resolved_descriptions = self._resolved_descriptions_for_rows(rows)
+                if rows and not output and (row.get("is_document") or all(r.get("ready") for r in rows)):
+                    for item in rows:
+                        eid = item.get("engine_id")
+                        if eid and eid not in pinned:
+                            pinned.append(eid)
+                            self.pins[eid] = self.pins.get(eid, 0) + 1
+                    sid = pinned[0] if pinned else None
+                elif rows and not output:
                     output = dict(data=row["name"], status=self.line(row))
-        if sid or (row and row.get("is_document")):
+        if rows and not output:
             relay = self.relay
             try:
                 if relay is not None:
@@ -400,9 +660,16 @@ class QueryMixin:
                         self.http.get(relay.embed_endpoint() + "/models",
                                       headers={"Authorization": "Bearer " + relay.embed_token},
                                       timeout=15).raise_for_status()
+                question_kwargs = dict(mode=mode, document_bindings=resolved_bindings,
+                                       run_rules=resolved_rules, session_key=session_key)
+                # Keep the pre-E6 call shape for single-source callers and
+                # test doubles.  New fields are needed only for multi-source
+                # or non-empty description overlays.
+                if len(rows) > 1:
+                    question_kwargs["selected_rows"] = rows
+                row = dict(row, _run_snapshot=(resolved_bindings or [], resolved_descriptions))
                 output = self.run_question(question, row, run_id, export_dir or folder, call,
-                                           mode=mode, document_bindings=document_bindings,
-                                           run_rules=run_rules, session_key=session_key)
+                                           **question_kwargs)
             except InterruptedError:
                 output = dict(status="cancelled")
             except Exception as exc:
@@ -412,10 +679,11 @@ class QueryMixin:
                 if relay is not None:
                     relay.query_activity(-1)
                 with self.mutex:
-                    if sid in self.pins:
-                        self.pins[sid] -= 1
-                        if not self.pins[sid]:
-                            del self.pins[sid]
+                    for eid in pinned:
+                        if eid in self.pins:
+                            self.pins[eid] -= 1
+                            if not self.pins[eid]:
+                                del self.pins[eid]
         output["duration_ms"] = int((time.perf_counter() - started) * 1000)
         if mode is not None:
             output.setdefault("mode", mode)
@@ -423,26 +691,68 @@ class QueryMixin:
         if row:
             for key in ("source_id", "scope", "scope_id"):
                 output.setdefault(key, row.get(key))
+            if len(rows) > 1:
+                output.setdefault("source_ids", [r.get("source_id") for r in rows])
         self._record_history(question, row, output, call=call)
         return output
 
     def run_question(self, question, row, run_id, export_dir=None, call=None, *, mode=None,
-                     document_bindings=None, run_rules=None, session_key=None):
+                     document_bindings=None, run_rules=None, session_key=None,
+                     selected_rows=None, run_descriptions=None):
         from rubik import CLARIFY_ERROR, export_filename, checked_path
         started = time.perf_counter()
         if call:
             call.update(self)
+        selected_rows = selected_rows or [row]
         sid = row.get("engine_id") or row.get("source_id") or row.get("source")
+        physical_ids = []
+        logical_ids = []
+        for selected in selected_rows:
+            eid = selected.get("engine_id")
+            lid = selected.get("source_id") or eid or selected.get("source")
+            if eid and eid not in physical_ids:
+                physical_ids.append(eid)
+            if lid and lid not in logical_ids:
+                logical_ids.append(lid)
         mode = mode or ("documents" if row.get("is_document") else "tables")
         bindings = []
-        if mode in ("documents", "mixed"):
-            bindings = self._authorized_bindings(
-                document_bindings or row.get("document_bindings"),
-                sql_source="__documents__" if mode == "documents" else
-                (row.get("logical_source_id") or row.get("source_id") or sid),
-                scope=row.get("requested_scope"))
+        if "_run_snapshot" in row:
+            bindings, run_descriptions = row["_run_snapshot"]
+        elif mode in ("documents", "mixed"):
+            if len(selected_rows) > 1:
+                allowed = []
+                for selected in selected_rows:
+                    allowed.extend(self._document_bindings(
+                        sql_source=selected.get("source_id") or selected.get("engine_id"),
+                        scope=row.get("requested_scope")))
+                # General documents are valid for a mixed query, then merge
+                # duplicate containers while preserving collection order.
+                if mode == "mixed":
+                    allowed.extend(self._document_bindings(sql_source="__documents__",
+                                                           scope=row.get("requested_scope")))
+                merged = {}
+                for item in allowed:
+                    current = merged.setdefault(item["container_id"],
+                        {"container_id": item["container_id"], "collection_ids": [],
+                         "revision": item.get("revision", 1)})
+                    for cid in item.get("collection_ids", []):
+                        if cid not in current["collection_ids"]:
+                            current["collection_ids"].append(cid)
+                    current["revision"] = max(current["revision"], item.get("revision", 1))
+                bindings = self._authorized_bindings(document_bindings or list(merged.values()),
+                                                     sql_source="__documents__",
+                                                     scope=row.get("requested_scope"),
+                                                     permitted=list(merged.values()))
+            else:
+                bindings = self._authorized_bindings(
+                    document_bindings or row.get("document_bindings"),
+                    sql_source="__documents__" if mode == "documents" else
+                    (row.get("logical_source_id") or row.get("source_id") or sid),
+                    scope=row.get("requested_scope"))
         if run_rules is None:
-            run_rules = self._resolved_rules(row)
+            run_rules = self._resolved_rules_for_rows(selected_rows)
+        if run_descriptions is None:
+            run_descriptions = self._resolved_descriptions_for_rows(selected_rows)
         active_model = self.active_chat_model_id()
         chat_model_id = active_model
         if not chat_model_id and not self.strict_source_chat_model:
@@ -463,12 +773,17 @@ class QueryMixin:
         if run_id:
             body = dict(resume_run_id=run_id, answer={"text": question}, chat_model_id=chat_model_id,
                         session_key=session_key or self._session_id(), document_bindings=bindings,
-                        run_rules=run_rules or [])
+                        run_rules=run_rules or [], run_descriptions=run_descriptions or [],
+                        description_revisions={str(r.get("id")): r.get("revision")
+                                               for r in (run_descriptions or []) if r.get("id")})
         else:
-            body = dict(question=question, source_ids=[] if mode == "documents" else [sid],
+            body = dict(question=question, source_ids=[] if mode == "documents" else physical_ids,
                         project_id=project_id, chat_model_id=chat_model_id,
-                        allow_cross_project_sources=bool(cross_scope), mode=mode,
+                        allow_cross_project_sources=bool(cross_scope or len(selected_rows) > 1), mode=mode,
                         document_bindings=bindings, run_rules=run_rules or [],
+                        run_descriptions=run_descriptions or [],
+                        description_revisions={str(r.get("id")): r.get("revision")
+                                               for r in (run_descriptions or []) if r.get("id")},
                         session_key=session_key or self._session_id(), owner_key=owner_key,
                         rule_proposals=True)
         try:
@@ -481,11 +796,19 @@ class QueryMixin:
         descriptor = {"requested_scope": row.get("requested_scope"), "source": row.get("source") or sid, "engine_id": sid,
                       "scope": row.get("scope", "session"), "scope_id": row.get("scope_id"),
                       "source_id": row.get("source_id"), "session_id": self._session_id(),
-                      "source_ids": [row.get("source_id")] if sid else [], "engine_ids": [sid] if sid else [],
+                      "source_ids": logical_ids if sid else [], "engine_ids": physical_ids,
+                      "sources": [{"source_id": r.get("source_id"), "engine_id": r.get("engine_id"),
+                                   "scope": r.get("scope"), "scope_id": r.get("scope_id"),
+                                   "name": r.get("name"), "knowledge_version": r.get("knowledge_version")}
+                                  for r in selected_rows],
                       "mode": mode, "session_key": session_key or self._session_id(),
                       "document_bindings": bindings,
                       "rule_revisions": [{"id": r.get("id"), "revision": r.get("revision")}
-                                         for r in (run_rules or []) if isinstance(r, dict)]}
+                                         for r in (run_rules or []) if isinstance(r, dict)],
+                      "run_descriptions": run_descriptions or [],
+                      "description_revisions": {str(r.get("id")): r.get("revision")
+                                                for r in (run_descriptions or [])
+                                                if isinstance(r, dict) and r.get("id")}}
         with self.mutex:
             self.state.setdefault("runs", {})[rid] = descriptor
             self.pending[rid] = time.monotonic() + 600
@@ -507,7 +830,9 @@ class QueryMixin:
                       source_id=row.get("source_id") or sid, scope=row.get("scope", "session"),
                       scope_id=row.get("scope_id"), duration_ms=duration,
                       mode=mode, answer=None, sql=None, csv=None,
-                      used_sources=[], citations=[], applied_rules=[])
+                      used_sources=[], citations=[], applied_rules=[], sql_frames=[])
+        if len(selected_rows) > 1:
+            output.update(data=", ".join(r["name"] for r in selected_rows), source_ids=logical_ids)
         if run.get("status") == "cancelled":
             output["status"] = "cancelled"
             return output
@@ -517,12 +842,26 @@ class QueryMixin:
             return output
         result = run.get("result") or {}
         frames = result.get("frames") or run.get("frames") or []
+        frames = [f for f in frames if f.get("kind", "sql") == "sql"] if mode != "documents" else []
         main = next((f for f in frames if f.get("frame_id") == result.get("main_frame_id")),
                     frames[-1] if frames else None)
         output.update(answer=result.get("answer_markdown"), sql=None, csv=None,
                       mode=mode, used_sources=result.get("used_sources", []),
                       citations=result.get("citations", []), applied_rules=result.get("applied_rules", []),
                       rule_proposal=result.get("rule_proposal"), description_proposal=result.get("description_proposal"))
+        if frames:
+            by_engine = {r.get("engine_id"): r.get("source_id") for r in selected_rows}
+            sql_frames = []
+            for frame in frames:
+                if frame.get("kind", "sql") != "sql":
+                    continue
+                eid = frame.get("engine_id") or frame.get("source_id") or frame.get("db_id") or (sid if len(selected_rows) == 1 else None)
+                sql_frames.append({"frame_id": frame.get("frame_id"),
+                                   "source_id": by_engine.get(eid, frame.get("source_id")),
+                                   "engine_id": eid, "sql": frame.get("sql"),
+                                   "row_count": frame.get("row_count")})
+            output["sql_frames"] = sql_frames
+            output["source_ids"] = logical_ids
         if main and mode != "documents":
             output["sql"] = main.get("sql")
             if call:
@@ -616,7 +955,7 @@ class QueryMixin:
             "answer_preview": str(answer or "")[:300], "error": err,
         }
         if isinstance(output, dict):
-            for key in ("mode", "used_sources", "citations", "applied_rules", "rule_proposal", "description_proposal"):
+            for key in ("mode", "source_ids", "sql_frames", "used_sources", "citations", "applied_rules", "rule_proposal", "description_proposal"):
                 if key in output:
                     record[key] = output[key]
         root = Path(self.root) / "history"
