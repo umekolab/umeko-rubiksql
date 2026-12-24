@@ -158,7 +158,7 @@ def _wait_descriptor(home: Path, process: subprocess.Popen, timeout: float = 60.
     raise TimeoutError("frozen host-managed daemon did not publish service.json")
 
 
-def _admin(client: httpx.Client, method: str, path: str, **payload):
+def _admin(client: httpx.Client, method: str, path: str, /, **payload):
     response = client.request(method, path, json=payload or None)
     if response.status_code >= 400:
         raise RuntimeError(f"{method} {path}: {response.status_code} {response.text[:500]}")
@@ -223,7 +223,10 @@ def _stdio(exe: Path, env: dict[str, str]):
     )
     try:
         _rpc(process, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                       "params": {"protocolVersion": "2025-03-26"}})
+                       "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                                  "clientInfo": {"name": "wave-b-check", "version": "1"}}})
+        process.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        process.stdin.flush()
         tools = _rpc(process, {"jsonrpc": "2.0", "id": 2, "method": "tools/list",
                                "params": {}})
         names = {row.get("name") for row in tools.get("result", {}).get("tools", [])}
