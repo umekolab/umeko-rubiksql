@@ -85,10 +85,13 @@ def tools_with_documents(tools: list[dict], enabled: bool) -> list[dict]:
             # plan available before prose; quality improvement remains a
             # hypothesis to evaluate, not a decoding/validation guarantee.
             parameters["properties"] = {"citations": copy.deepcopy(_CITATIONS), **parameters["properties"]}
-    return result + copy.deepcopy(_TOOLS)
+    existing = {tool.get("function", {}).get("name") for tool in result}
+    return result + [tool for tool in copy.deepcopy(_TOOLS)
+                     if tool.get("function", {}).get("name") not in existing]
 
 
 _DOCUMENT_METADATA = ("source_id", "collection_id", "collection_name", "doc_id", "document_id", "path", "title", "display_title",
+                      "display_name", "logical_source_id", "document_revision", "use_model_metadata",
                       "title_unknown_reason", "reporting_period_unknown_reason", "metadata_method", "inference_scope",
                       "reporting_period", "period", "periods", "dates", "period_conflict", "confidence", "page", "page_number", "page_numbers",
                       "page_start", "page_end", "page_range_reason")

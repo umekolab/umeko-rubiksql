@@ -26,6 +26,7 @@ from ..concurrency.pools import finish_pool_task, save_in_pool, submit_in_pool
 from ..errors import Conflict, NotFound, ValidationError
 from ..sources import introspect, open_database
 from ..storage.db import now_iso
+from .owner import document_owner
 from .ownership import build_dictionary, infer_owner
 from .parsing import INDEX_REVISION, Page, chunk_pages, parse_file
 from .metadata import infer_document_metadata
@@ -56,9 +57,23 @@ class ScopedDocuments:
     def __init__(self, service, sources, access, question=''):
         self.service, self.sources, self.access = service, list(sources), access
         self.question = question
+        self.bindings = ()
         with service.lock:
             self.collections = [c for sid in self.sources for c in service.store.list_collections(sid, access)]
-        self.has_documents = bool(self.collections)
+            self.has_documents = any(service.store.list_documents(sid, access) for sid in self.sources)
+
+    def check_snapshot(self):
+        """Do not serve text from stale grants, including saved tool pages."""
+        with self.service.lock:
+            for binding in self.bindings:
+                cid = binding["container_id"]
+                try:
+                    live = self.service.store.get_container(cid)
+                except KeyError as exc:
+                    raise PermissionError("snapshot_changed") from exc
+                if (live["state"] != "active" or live["revision"] != binding.get("revision", live["revision"])
+                        or live["generation"] != binding.get("generation", live["generation"])):
+                    raise PermissionError("snapshot_changed")
 
     def _entities(self, source_id, entities):
         if entities is None:
@@ -80,12 +95,20 @@ class ScopedDocuments:
             raise ValidationError('检索内容不能为空')
         top_k = max(1, min(int(top_k), 100))
         output = []
+        embeddings = {}
+        self.check_snapshot()
         for sid in self.sources:
             permitted = [c for c in self.collections if c['source_id'] == sid]
             named = {c['id'] for c in permitted if c['name'] and c['name'] in self.question}
             # Preserve the actual user's collection choice even when the model
             # omits its name from the search query or supplies an old copy.
-            visible = [c for c in permitted if not collection or named or collection in (c['id'], c['name'])]
+            if collection:
+                # A tool-supplied name can only narrow the host allowlist.
+                visible = [c for c in permitted if collection in (c['id'], c['name'])]
+            elif named:
+                visible = [c for c in permitted if c['id'] in named]
+            else:
+                visible = permitted
             if not visible:
                 continue
             selected = self._entities(sid, entities)
@@ -113,9 +136,13 @@ class ScopedDocuments:
                 profile = (model_id, metadata.get('query_prefix', ''), metadata.get('document_prefix', ''))
                 profiles.setdefault(profile, []).append(item['id'])
             for (model_id, query_prefix, _), collection_ids in profiles.items():
-                client = self.service.models.embedding_client(model_id)
-                query_vector = client.embed_many([query_prefix + expanded])[0]
+                key = (model_id, query_prefix + expanded)
+                if key not in embeddings:
+                    client = self.service.models.embedding_client(model_id)
+                    embeddings[key] = client.embed_many([key[1]])[0]
+                query_vector = embeddings[key]
                 with self.service.lock:
+                    self.check_snapshot()
                     output += self.service.store.search(sid, expanded, self.access, entities=selected,
                         collection_ids=collection_ids, limit=top_k, query_vector=query_vector, period=period,
                         canonical_document_ids=canonical_ids)
@@ -123,6 +150,7 @@ class ScopedDocuments:
         return {'chunks': output[:top_k]}
 
     def read(self, doc_id, chunk_id=None, around=0):
+        self.check_snapshot()
         for sid in self.sources:
             try:
                 with self.service.lock:
@@ -151,7 +179,10 @@ class ScopedDocuments:
                         collection_name=doc.get('collection_name'))
             # Citation display metadata comes from the same permission-filtered
             # stored document, never from model-supplied title or period hints.
-            for field in ('title', 'display_title', 'reporting_period'):
+            item.update(document_id=doc['id'], container_id=doc['source_id']
+                        if document_owner(doc['source_id']).is_container else None)
+            for field in ('title', 'display_title', 'reporting_period', 'display_name',
+                          'logical_source_id', 'document_revision', 'metadata_method', 'use_model_metadata'):
                 item[field] = doc.get(field)
             referenced = (doc['chunks'][0] if item.get('chunk_id') and doc['chunks'] else
                           next((chunk for chunk in doc['chunks'] if source_match(chunk['text'], quote) is not None), None))
@@ -175,6 +206,7 @@ class DocumentService:
         self.root = settings.data_dir / 'documents'
         self.store = DocumentStore(self.root)
         self.lock = threading.RLock()
+        self.store.attach_lock(self.lock)
         self.jobs = sqlite3.connect(str(self.root / 'jobs.sqlite3'), check_same_thread=False)
         self.jobs.row_factory = sqlite3.Row
         self.jobs.execute('CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, source_id TEXT, collection_id TEXT, status TEXT, created_at TEXT, finished_at TEXT, result TEXT, error TEXT)')
@@ -188,6 +220,124 @@ class DocumentService:
         self.tasks = set()
         from .redetection import MetadataRedetection
         self.metadata_detection = MetadataRedetection(self)
+
+    @staticmethod
+    def _validate_container_id(container_id):
+        if not isinstance(container_id, str) or not document_owner(container_id).is_container:
+            raise ValidationError('容器标识必须符合 dc_<hex> 格式')
+        return container_id
+
+    def ensure_container(self, container_id, *, logical_source_id=None, use_model_metadata=False):
+        """Return an isolated container and its target collection.
+
+        Containers use the existing store's source_id column as an opaque
+        owner key. They never require a catalog SQL source and therefore can
+        be used for zero-table sessions.
+        """
+        container_id = self._validate_container_id(container_id)
+        with self.lock:
+            row = self.store.ensure_container(container_id)
+            if row['state'] != 'active':
+                raise Conflict('文档容器正在删除')
+            collections = {c["metadata"].get("logical_source_id"): c
+                           for c in self.store.list_container_collections(container_id)}
+            for target in (None, logical_source_id):
+                if target not in collections:
+                    collections[target] = self.store.create_container_collection(
+                        container_id, logical_source_id=target, use_model_metadata=use_model_metadata)
+            return dict(container_id=container_id, collection_id=collections[logical_source_id]["id"],
+                        default_collection_id=collections[None]["id"], generation=row["generation"],
+                        revision=row["revision"])
+
+    def put_document(self, cid, col, path, document_id, display_name, *, replace, target=None):
+        from contextlib import ExitStack
+        self._validate_container_id(cid)
+        did = document_id or uuid.uuid4().hex
+        target = target or col
+        with ExitStack() as stack:
+            for key in sorted({col, target}):
+                stack.enter_context(self.store._mutation_lock(cid, key))
+            with self.lock:
+                existing = self.store.db.execute(
+                    "SELECT source_id,collection_id FROM documents WHERE id=?", (did,)).fetchone()
+                if replace and (not existing or tuple(existing) != (cid, col)):
+                    raise NotFound("文档不存在")
+                if not replace and existing:
+                    raise Conflict("文档已存在")
+                self.store.get_collection(cid, target)
+            self.import_files(cid, target, [path], replace_missing=False, document_id=did,
+                              move_from=col if target != col else None,
+                              display_name=display_name or Path(path).name)
+            with self.lock:
+                result = next(d for d in self.list_container_documents(cid) if d["document_id"] == did)
+                result["container"] = self.container_state(cid)
+                return result
+
+    def container_state(self, container_id):
+        self._validate_container_id(container_id)
+        with self.lock:
+            try:
+                row = self.store.get_container(container_id)
+            except KeyError:
+                raise NotFound('文档容器不存在')
+            return row
+
+    def list_container_documents(self, container_id):
+        with self.lock:
+            if self.container_state(container_id)['state'] != 'active':
+                return []
+            rows = self.store.list_container_documents(container_id)
+            output = []
+            for row in rows:
+                ranges = self.store.db.execute('SELECT DISTINCT page_start,page_end FROM chunks WHERE document_id=?', (row['id'],)).fetchall()
+                pages = {p for start, end in ranges if start and end for p in range(start, end + 1)}
+                output.append({'document_id': row['id'], 'collection_id': row['collection_id'],
+                    'display_name': row.get('display_name'), 'format': row.get('format'),
+                    'page_count': len(pages), 'chunk_count': row.get('chunk_count', 0),
+                    'logical_source_id': row.get('logical_source_id'), 'revision': row.get('revision', 1),
+                    'imported_at': row.get('imported_at'), 'warnings': row.get('warnings', [])})
+        return output
+
+    def delete_container_document(self, container_id, collection_id, document_id):
+        state = self.container_state(container_id)
+        if state['state'] != 'active':
+            raise Conflict('文档容器正在删除')
+        with self.lock:
+            row = self.store.db.execute('SELECT id FROM documents WHERE source_id=? AND collection_id=? AND id=?',
+                                        (container_id, collection_id, document_id)).fetchone()
+            if row is None:
+                raise NotFound('文档不存在')
+        self.store.delete_document(container_id, collection_id, document_id,
+                                       expected_generation=state['generation'],
+                                       batch_size=self.settings.embed_batch_size)
+        return {'deleted': document_id}
+
+    def delete_container(self, container_id):
+        self.container_state(container_id)
+        # DocumentStore invalidates admission under the service lock and then
+        # releases it before waiting on collection locks.  Holding this lock
+        # across the purge would invert the keyed-lock order used by imports.
+        self.store.delete_container(container_id)
+        with self.lock:
+            self.jobs.execute('DELETE FROM jobs WHERE source_id=?', (container_id,))
+            self.jobs.commit()
+        return {'container_id': container_id, 'deleted': True}
+
+    def purge_source(self, source_id):
+        """Remove legacy source-bound collections during catalog purge."""
+        if document_owner(source_id).is_container:
+            return
+        with self.lock:
+            collections = [r[0] for r in self.store.db.execute(
+                'SELECT id FROM collections WHERE source_id=?', (source_id,))]
+        for collection_id in collections:
+            self.store.delete_collection(source_id, collection_id)
+        with self.lock:
+            with self.jobs:
+                self.jobs.execute("DELETE FROM jobs WHERE source_id=?", (source_id,))
+            path = self.root / f'dictionary-{source_id}.json'
+            if path.exists():
+                path.unlink()
 
     def start_metadata_detection(self):
         if not getattr(self, '_imports_recovered', False):
@@ -205,7 +355,8 @@ class DocumentService:
             try:
                 request = json.loads(job['request'])
                 collection = await save_in_pool(read_collection, job)
-                self._launch_import(collection, request.get('paths') or [], job['id'])
+                self._launch_import(collection, request.get('paths') or [], job['id'],
+                                    replace_missing=request.get('replace_missing', True))
             except Exception as exc:
                 from ..sources.redact import public_error
                 await save_in_pool(self._update_job,
@@ -239,6 +390,8 @@ class DocumentService:
         SQLite reflection may omit ``main`` although SQL tools use it. Resolve
         that difference once per operation; ambiguous bare names need a schema.
         """
+        if document_owner(source_id).is_container:
+            return lambda table, schema=None: f'{schema}.{table}' if schema else str(table)
         source = self.catalog.get_source(source_id)
         meta = self.catalog.knowledge_state.load_meta(source_id, source['active_version']) if source.get('active_version') else None
         tables = list(meta.tables) if meta else []
@@ -271,6 +424,11 @@ class DocumentService:
 
     def access(self, source_id, table_policy=None, collection_policy=None):
         # Knowledge metadata does not open a source database to enforce access.
+        if document_owner(source_id).is_container:
+            with self.lock:
+                collections = self._collections(source_id)
+            allowed = policy_ids(collection_policy, {c['id'] for c in collections})
+            return DocumentAccess({source_id: {'*'}}, {source_id: allowed})
         source = self.catalog.get_source(source_id)
         meta = self.catalog.knowledge_state.load_meta(source_id, source['active_version']) if source.get('active_version') else None
         tables = set()
@@ -282,7 +440,33 @@ class DocumentService:
         allowed = policy_ids(collection_policy, {c['id'] for c in collections})
         return DocumentAccess({source_id: tables}, {source_id: allowed})
 
-    def bind(self, scope, collection_policy=None, question=''):
+    def bind(self, scope, collection_policy=None, question='', *, document_bindings=None, mode=None):
+        # Document-only runs have no SQL ScopedSource objects.  Resolve their
+        # opaque container bindings directly and keep the allowlist narrow even
+        # when a model later supplies a collection argument.
+        selected = []
+        allowed: dict[str, set[str]] = {}
+        for binding in document_bindings or []:
+            if not isinstance(binding, dict):
+                continue
+            container_id = binding.get('container_id')
+            if not document_owner(container_id).is_container:
+                continue
+            self.container_state(container_id)
+            collection_ids = binding.get('collection_ids')
+            entries = self._collections(container_id)
+            permitted = {item['id'] for item in entries}
+            if isinstance(collection_ids, list):
+                permitted.intersection_update(str(item) for item in collection_ids)
+            if permitted:
+                selected.append(container_id)
+                allowed[container_id] = permitted
+        if mode == 'documents' or (not scope.sources and document_bindings):
+            if not selected:
+                return ScopedDocuments(self, [], DocumentAccess({}, {}), question)
+            docs = ScopedDocuments(self, selected, DocumentAccess({sid: {'*'} for sid in selected}, allowed), question)
+            docs.bindings = document_bindings
+            return docs
         sources = scope.sources
         tables = {s.id: set(s.allowed_tables) for s in sources}
         collections = {}
@@ -290,13 +474,23 @@ class DocumentService:
             entries = self._collections(source.id)
             policy = (collection_policy or {}).get(source.id)
             collections[source.id] = policy_ids(policy, {c['id'] for c in entries})
-        return ScopedDocuments(self, [s.id for s in sources], DocumentAccess(tables, collections), question)
+        # Mixed runs keep SQL sources and append only the bridge-authorized
+        # container collections. A model-supplied collection cannot widen this
+        # allowlist because ScopedDocuments.search narrows within it.
+        for container_id in selected:
+            tables[container_id] = {'*'}
+            collections[container_id] = allowed[container_id]
+        docs = ScopedDocuments(self, [s.id for s in sources] + selected, DocumentAccess(tables, collections), question)
+        docs.bindings = document_bindings or ()
+        return docs
 
     def scoped(self, source_id, table_policy=None, collection_policy=None, *, question=''):
         return ScopedDocuments(self, [source_id], self.access(source_id, table_policy, collection_policy), question)
 
     def create_collection(self, source_id, name, *, kind='files', table=None, column=None,
                           embedding_model_id=None, document_prefix='', query_prefix=''):
+        if document_owner(source_id).is_container:
+            raise ValidationError('请使用文档容器管理接口')
         self.catalog.get_source(source_id)
         if not isinstance(document_prefix, str) or not isinstance(query_prefix, str):
             raise ValidationError('文档和查询前缀必须是字符串')
@@ -391,7 +585,8 @@ class DocumentService:
                 'legacy_embedding_profile': dict(profile), 'legacy_embedding_profile_evidence': evidence_ref})
 
     def _sync(self, source_id, collection_id, documents, previous, client, *, profile=_PROFILE_UNSET, config_revision=_PROFILE_UNSET,
-              on_document_error=None, preserve_document_ids=None):
+              on_document_error=None, preserve_document_ids=None, replace_missing=True,
+              expected_generation=None):
         """Consume one document and one embedding batch at a time."""
         with self.lock:
             collection = self.store.get_collection(source_id, collection_id)
@@ -455,7 +650,8 @@ class DocumentService:
             legacy_embedding_profile=collection['metadata'].get('legacy_embedding_profile')
                 if collection['metadata'].get('legacy_embedding_profile_evidence') else None,
             reuse_stats=stats, on_document_error=failed_sync if on_document_error else None,
-            preserve_document_ids=preserve_document_ids)
+            preserve_document_ids=preserve_document_ids, replace_missing=replace_missing,
+            expected_generation=expected_generation)
         result.update(stats)
         return result
 
@@ -468,7 +664,8 @@ class DocumentService:
         parser or embedding client is invoked. Current metadata is reused unless
         prepared pages are explicitly supplied for that document.
         """
-        self.catalog.get_source(source_id)
+        if not document_owner(source_id).is_container:
+            self.catalog.get_source(source_id)
         with self.lock:
             collections = {item['id']: item for item in self._collections(source_id)}
             if collection_id is not None and collection_id not in collections:
@@ -491,7 +688,8 @@ class DocumentService:
                 source_table=collection.get('table') if is_column else None,
                 text_column=collection.get('column') if is_column else None)
             title = metadata.pop('title', None)
-            warning_metadata = {key: document['metadata'][key] for key in ('parse_warnings', 'warning_count', 'index_revision', 'embedding_profile', 'embedding_config_revision')
+            warning_metadata = {key: document['metadata'][key] for key in ('parse_warnings', 'warning_count', 'index_revision', 'embedding_profile', 'embedding_config_revision',
+                              'display_name', 'logical_source_id', 'document_revision', 'metadata_method', 'use_model_metadata')
                                 if key in document['metadata']}
             updates.append({'document_id': document['id'], 'title': title,
                             'metadata': {**metadata, **warning_metadata, 'schema_version': METADATA_VERSION}})
@@ -514,6 +712,8 @@ class DocumentService:
         return sa.Table(table.name, sa.MetaData(), schema=table.schema, autoload_with=handle.engine)
 
     def dictionary(self, source_id):
+        if document_owner(source_id).is_container:
+            return None
         canonical = self._canonicalizer(source_id)
         with self.source(source_id) as (handle, spec):
             schema = introspect(handle, spec, include_counts=False)
@@ -555,17 +755,22 @@ class DocumentService:
                              if entry['owner'] == index and entry.get('confidence') == 'high')
         return ' '.join([query, *dict.fromkeys(names)])
 
-    def import_files(self, source_id, collection_id, paths, *, prepared_documents=None, _warning_report=None):
+    def import_files(self, source_id, collection_id, paths, *, prepared_documents=None, _warning_report=None,
+                     replace_missing=True, document_id=None, display_name=None, move_from=None):
         from .redetection import FAILURE_REASONS
         warning_report = _warning_report if _warning_report is not None else []
         failed_files = []
         preserved_ids = set()
 
         def failed(document, exc):
+            if document_owner(source_id).is_container:
+                raise ValidationError('文档解析或索引失败') from exc
             from ..sources.redact import public_error
             failed_files.append({'path': document['path'], 'error': public_error(exc)})
 
         def needs_metadata_retry(metadata):
+            if metadata.get('metadata_method') == 'local_only':
+                return False
             if (metadata.get('metadata_method') != 'model_with_page_evidence'
                     or metadata.get('metadata_format_version') != METADATA_FORMAT_VERSION):
                 return True
@@ -589,7 +794,9 @@ class DocumentService:
             collection = self.store.get_collection(source_id, collection_id)
         if collection['metadata'].get('kind') != 'files':
             raise ValidationError('这个集合来自长文本字段，请使用字段索引入口')
-        dictionary = self.dictionary(source_id) if prepared_documents is None else None
+        use_model_metadata = bool(collection['metadata'].get('use_model_metadata', True))
+        expected_generation = self.container_state(source_id)['generation'] if document_owner(source_id).is_container else None
+        dictionary = self.dictionary(source_id) if prepared_documents is None and not document_owner(source_id).is_container else None
         model = self._embedding_model(source_id, collection_id)
         client = self.models.embedding_client(model.id)
         profile = self._model_embedding_profile(model, collection['metadata'], client)
@@ -646,12 +853,27 @@ class DocumentService:
                 parse_warnings = [{'page_number': page.page_number, 'warning': warning}
                                   for page in pages for warning in page.warnings]
                 report(document_id, relative, parse_warnings)
-                owners = infer_owner([{'text': p.text, 'page': p.page_number} for p in pages], dictionary)
+                owners = infer_owner([{'text': p.text, 'page': p.page_number} for p in pages], dictionary) if dictionary else []
                 for owner in owners:
                     owner['row_key'] = dict(zip(owner['key'], owner['value'])) if isinstance(owner['key'], list) else {owner['key']: owner['value']}
                 chunks = chunk_pages(pages)
-                metadata = read_file_metadata_sync(self.models, pages)
-                title = metadata.pop('title', None)
+                if not chunks and not use_model_metadata:
+                    raise ValidationError('文档没有可读取的文本')
+                if use_model_metadata:
+                    metadata = read_file_metadata_sync(self.models, pages)
+                    title = metadata.pop('title', None)
+                else:
+                    # Container imports are local-only. infer_document_metadata
+                    # extracts headings and filename hints without a chat call.
+                    metadata = infer_document_metadata(path=path,
+                        pages=[{**asdict(p), 'chunk_id': None} for p in pages])
+                    heading = next((line.lstrip('# ').strip() for page in pages
+                                    for line in page.text.splitlines() if line.strip()), '')
+                    title = metadata.pop('title', None) or heading[:240] or Path(display_name or relative).stem
+                    metadata.update(metadata_method='local_only', metadata_detection_error=None,
+                                    display_name=display_name or relative,
+                                    use_model_metadata=False, logical_source_id=collection['metadata'].get('logical_source_id'),
+                                    )
                 del pages  # Chunks carry strings/JSON, never Page or PDF page objects.
                 return {**base, 'owners': owners, 'chunks': ({**asdict(c), 'path': relative} for c in chunks), 'title': title,
                         'metadata': {**metadata, 'schema_version': METADATA_VERSION,
@@ -670,18 +892,31 @@ class DocumentService:
                         raise ValidationError(f'导入文件路径重复：{relative}')
                     seen.add(relative)
                     previous = old.get(relative)
+                    if document_id:
+                        previous = next((item for item in old.values() if item['id'] == document_id), None)
                     try:
                         with path.open('rb') as stream:
                             content_hash = hashlib.file_digest(stream, 'sha256').hexdigest()
-                        document_id = previous['id'] if previous else uuid.uuid4().hex
-                        base = {'document_id': document_id, 'path': relative, 'content_hash': content_hash, 'mtime': path.stat().st_mtime}
-                        if (previous and previous['content_hash'] == content_hash and same_index_metadata(previous['metadata'],
+                        identity = previous['id'] if previous else (document_id or uuid.uuid4().hex)
+                        base = {'document_id': identity, 'path': relative, 'content_hash': content_hash, 'mtime': path.stat().st_mtime}
+                        if (not document_id and previous and previous['content_hash'] == content_hash and same_index_metadata(previous['metadata'],
                                 {'index_revision': INDEX_REVISION, 'embedding_config_revision': config_revision})
                                 and not needs_metadata_retry(previous['metadata'])):
-                            report(document_id, relative, previous.get('parse_warnings', []))
-                            yield {**base, 'owners': previous['owners'], 'row_links': []}
+                            report(identity, relative, previous.get('parse_warnings', []))
+                            unchanged_metadata = dict(previous.get('metadata') or {})
+                            if display_name:
+                                unchanged_metadata['display_name'] = display_name
+                            elif document_owner(source_id).is_container:
+                                unchanged_metadata.setdefault('display_name', relative)
+                            yield {**base, 'owners': previous['owners'], 'row_links': [],
+                                   'metadata': unchanged_metadata}
                         else:
-                            yield parsed_document(path, relative, base)
+                            parsed = parsed_document(path, relative, base)
+                            if display_name:
+                                parsed.setdefault('metadata', {})['display_name'] = display_name
+                            if move_from:
+                                parsed['move_from'] = move_from
+                            yield parsed
                     except Exception as exc:
                         failed({'path': relative}, exc)
                         if previous:
@@ -690,7 +925,8 @@ class DocumentService:
                             preserved_ids.add(previous['id'])
             result = self._sync(source_id, collection_id, documents(), old, client, profile=profile,
                                 config_revision=config_revision, on_document_error=failed,
-                                preserve_document_ids=preserved_ids)
+                                preserve_document_ids=preserved_ids, replace_missing=replace_missing,
+                                expected_generation=expected_generation)
             result.update(warnings=warning_report, warning_count=len(warning_report),
                           failed_files=failed_files, failed_count=len(failed_files))
             if unreadable_archive:
@@ -797,7 +1033,7 @@ class DocumentService:
             ids = [r[0] for r in self.jobs.execute('SELECT id FROM jobs WHERE source_id=? AND collection_id=? ORDER BY created_at DESC', (source_id, collection_id))]
         return {'jobs': [self.get_job(source_id, collection_id, job_id) for job_id in ids]}
 
-    def _prepare_import(self, source_id, collection_id, paths, upload_id):
+    def _prepare_import(self, source_id, collection_id, paths, upload_id, replace_missing=True):
         if upload_id:
             paths = [str(p) for p in self.catalog.uploads.files(upload_id, 'documents')]
         with self.lock:
@@ -810,12 +1046,13 @@ class DocumentService:
             job_id = uuid.uuid4().hex
             self.jobs.execute("INSERT INTO jobs(id,source_id,collection_id,status,created_at,request) VALUES(?,?,?,'queued',?,?)",
                               (job_id, source_id, collection_id, now_iso(),
-                               json.dumps({'paths': list(paths or [])}, ensure_ascii=False)))
+                               json.dumps({'paths': list(paths or []), 'replace_missing': replace_missing}, ensure_ascii=False)))
             self.jobs.commit()
             queued = self.get_job(source_id, collection_id, job_id)
         return collection, paths, job_id, queued
 
-    async def start_import(self, source_id, collection_id, paths=None, upload_id=None, upload_ids=None):
+    async def start_import(self, source_id, collection_id, paths=None, upload_id=None, upload_ids=None,
+                           replace_missing=True):
         if upload_ids is not None:
             if upload_id or paths or not upload_ids or len(set(upload_ids)) != len(upload_ids):
                 raise ValidationError('请只提供一组不重复的文档上传件')
@@ -827,14 +1064,14 @@ class DocumentService:
             paths = await save_in_pool(uploaded_paths)
         # Own the short admission task before its first worker await. The
         # request may be canceled, but stop must still see its eventual job.
-        admission = asyncio.create_task(self._admit_import(source_id, collection_id, paths, upload_id))
+        admission = asyncio.create_task(self._admit_import(source_id, collection_id, paths, upload_id, replace_missing))
         self.tasks.add(admission)
         admission.add_done_callback(self.tasks.discard)
         return await finish_pool_task(admission)
 
-    async def _admit_import(self, source_id, collection_id, paths, upload_id):
-        collection, paths, job_id, queued = await save_in_pool(self._prepare_import, source_id, collection_id, paths, upload_id)
-        self._launch_import(collection, paths, job_id)
+    async def _admit_import(self, source_id, collection_id, paths, upload_id, replace_missing=True):
+        collection, paths, job_id, queued = await save_in_pool(self._prepare_import, source_id, collection_id, paths, upload_id, replace_missing)
+        self._launch_import(collection, paths, job_id, replace_missing=replace_missing)
         return queued
 
     def _update_job(self, statement, parameters):
@@ -842,7 +1079,7 @@ class DocumentService:
             self.jobs.execute(statement, parameters)
             self.jobs.commit()
 
-    def _launch_import(self, collection, paths, job_id):
+    def _launch_import(self, collection, paths, job_id, *, replace_missing=True):
         source_id, collection_id = collection['source_id'], collection['id']
         async def execute():
             warning_report = []
@@ -852,7 +1089,8 @@ class DocumentService:
                     importing = submit_in_pool('builds', self.import_column, source_id, collection_id)
                 else:
                     importing = submit_in_pool('builds', partial(self.import_files, source_id, collection_id,
-                                                                paths or [], _warning_report=warning_report))
+                                                                paths or [], _warning_report=warning_report,
+                                                                replace_missing=replace_missing))
                 result = await finish_pool_task(importing)
                 status, error = 'done', None
             except Exception as exc:

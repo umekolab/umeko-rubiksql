@@ -89,6 +89,134 @@ class RunService:
         main_sql._SQL_TIMEOUT_SEC = min(float(settings.sql_timeout_s), float(settings.sqlite_probe_timeout_s))
 
     # ---------- 查询 ----------
+    @staticmethod
+    def _canonical_bindings(bindings: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        """Normalize host document grants before persisting a run snapshot."""
+        normalized = []
+        for raw in bindings or []:
+            if not isinstance(raw, dict) or not raw.get("container_id"):
+                continue
+            item = {str(k): v for k, v in raw.items() if k in {"container_id", "collection_ids", "revision", "generation", "collection_revisions"}}
+            item["container_id"] = str(item["container_id"])
+            ids = item.get("collection_ids", [])
+            item["collection_ids"] = sorted({str(value) for value in ids}) if isinstance(ids, list) else []
+            revisions = item.get("collection_revisions", {})
+            item["collection_revisions"] = {str(k): int(v) for k, v in revisions.items() if isinstance(v, (int, float, str)) and str(v).isdigit()} if isinstance(revisions, dict) else {}
+            if item.get("revision") is not None:
+                try:
+                    item["revision"] = int(item["revision"])
+                except (TypeError, ValueError):
+                    item.pop("revision", None)
+            if item.get("generation") is not None:
+                try:
+                    item["generation"] = int(item["generation"])
+                except (TypeError, ValueError):
+                    item.pop("generation", None)
+            normalized.append(item)
+        return sorted(normalized, key=lambda value: (value["container_id"], tuple(value["collection_ids"])))
+
+    @staticmethod
+    def _bounded_rules(rules: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        """Keep host-resolved rules deterministic and within prompt budget."""
+        output = []
+        for raw in rules or []:
+            if not isinstance(raw, dict) or raw.get("id") is None:
+                continue
+            item = dict(raw)
+            item["id"] = str(item["id"])
+            for key, limit in (("title", 240), ("content", 4000)):
+                if key in item and item[key] is not None:
+                    item[key] = str(item[key])[:limit]
+            output.append(item)
+            if len(output) >= 100:
+                break
+        return output
+
+    def _admit_document_bindings(self, bindings: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        """Resolve live container and collection revisions at run admission."""
+        normalized = self._canonical_bindings(bindings)
+        service = getattr(self, "document_service", None)
+        if not normalized:
+            return []
+        if service is None:
+            raise Unprocessable("文档服务不可用", code="snapshot_changed")
+        resolved = []
+        for binding in normalized:
+            cid = binding["container_id"]
+            try:
+                state = service.container_state(cid)
+            except Exception as exc:
+                raise Unprocessable("文档容器不可用", code="snapshot_changed") from exc
+            if state.get("state") != "active":
+                raise Unprocessable("文档容器正在删除", code="snapshot_changed")
+            item = dict(binding)
+            live_generation = int(state.get("generation", 1))
+            if item.get("generation") is not None and int(item["generation"]) != live_generation:
+                raise Unprocessable("文档容器版本已变化", code="snapshot_changed")
+            item["generation"] = live_generation
+            revisions = {}
+            for collection_id in item.get("collection_ids", []):
+                try:
+                    with service.lock:
+                        collection = service.store.get_collection(cid, collection_id)
+                except Exception as exc:
+                    raise Unprocessable("文档集合不可用", code="snapshot_changed") from exc
+                revision = int(collection.get("revision", 1))
+                revisions[collection_id] = revision
+            requested_revisions = item.get("collection_revisions", {})
+            if requested_revisions and any(str(requested_revisions.get(cid)) != str(revision)
+                                           for cid, revision in revisions.items()
+                                           if cid in requested_revisions):
+                raise Unprocessable("文档集合版本已变化", code="snapshot_changed")
+            if not revisions or item.get("revision", state["revision"]) != state["revision"]:
+                raise Unprocessable("文档容器版本已变化", code="snapshot_changed")
+            item["collection_revisions"] = revisions
+            item["revision"] = state["revision"]
+            resolved.append(item)
+        return self._canonical_bindings(resolved)
+
+    def _run_snapshot(self, *, mode: str, scope: list[str], pinned: dict[str, int] | None,
+                      bindings: list[dict[str, Any]] | None, rules: list[dict[str, Any]] | None,
+                      session_key: str | None) -> dict[str, Any]:
+        source_versions = {str(key): value for key, value in (pinned or {}).items()}
+        for source_id in scope:
+            if source_id in source_versions:
+                continue
+            row = self.db.one("SELECT active_version FROM sources WHERE id=?", (source_id,))
+            if row is not None:
+                source_versions[source_id] = row["active_version"]
+        rule_revisions = {}
+        for row in rules or []:
+            if isinstance(row, dict) and row.get("id") is not None:
+                rule_revisions[str(row["id"])] = row.get("revision")
+        return {"mode": mode, "session_key": session_key, "source_versions": source_versions,
+                "document_bindings": self._canonical_bindings(bindings), "rule_revisions": rule_revisions}
+
+    def _live_snapshot_matches(self, snapshot: dict[str, Any], *, mode: str, scope: list[str],
+                               bindings: list[dict[str, Any]], rules: list[dict[str, Any]],
+                               session_key: str | None) -> bool:
+        if not isinstance(snapshot, dict):
+            return False
+        if snapshot.get("mode", mode) != mode or snapshot.get("session_key") != session_key:
+            return False
+        expected_bindings = self._canonical_bindings(bindings)
+        try:
+            live_bindings = self._admit_document_bindings(expected_bindings)
+        except Unprocessable:
+            return False
+        if live_bindings != expected_bindings:
+            return False
+        expected = self._run_snapshot(mode=mode, scope=scope, pinned=snapshot.get("source_versions"),
+                                      bindings=live_bindings, rules=rules, session_key=session_key)
+        saved_sources = snapshot.get("source_versions", {})
+        if saved_sources:
+            for source_id, version in saved_sources.items():
+                row = self.db.one("SELECT active_version FROM sources WHERE id=?", (source_id,))
+                if row is None or row["active_version"] != version:
+                    return False
+        return (self._canonical_bindings(snapshot.get("document_bindings")) == expected["document_bindings"]
+                and snapshot.get("rule_revisions", {}) == expected["rule_revisions"])
+
     def diagnosis_summary(self, run_id: str) -> dict[str, Any]:
         from .diagnosis import diagnosis_summary
         task = self._tasks.get(run_id)
@@ -536,7 +664,7 @@ class RunService:
         # The web recalculates access before every attempt. Never return the
         # earlier run id to a retry with a different owner or permission scope.
         fields = ("project_id", "source_ids", "allow_cross_project_sources", "owner_key", "conversation_key", "table_policy", "collection_policy",
-                  "resume_run_id", "restart_interrupted", "answer", "chat_model_id")
+                  "resume_run_id", "restart_interrupted", "answer", "chat_model_id", "mode", "document_bindings", "run_rules", "session_key")
         identity = {field: body[field] for field in fields if body.get(field) is not None}
         with self._creation_lock:
             existing = self.db.one("SELECT id, scope_json FROM runs WHERE client_ref=? AND json_extract(scope_json,'$.request_key')=?", (client_ref, key))
@@ -559,11 +687,21 @@ class RunService:
             raise ValidationError("输入文字最多 4000 字，请删减后发送")
         project_id = str(body.get("project_id") or "")
         self.catalog.get_project(project_id)
+        mode = body.get("mode")
+        if mode not in (None, "tables", "documents", "mixed"):
+            raise ValidationError("mode 必须是 tables、documents 或 mixed")
         source_ids = body.get("source_ids", "all")
         allow_cross_project = bool(body.get("allow_cross_project_sources", False)) or allow_cross_project_sources
         source_records = self.catalog.list_sources(project_id)
         queryable = {s["id"] for s in source_records if s["queryable"]}
-        if source_ids == "all" or source_ids is None:
+        if mode == "documents":
+            if source_ids != []:
+                raise Unprocessable("documents 模式不能请求 SQL 数据源", code="source_not_ready")
+            chosen = []
+            bindings = body.get("document_bindings") or []
+            if not isinstance(bindings, list) or not bindings:
+                raise Unprocessable("documents 模式需要至少一个文档绑定", code="no_documents")
+        elif source_ids == "all" or source_ids is None:
             chosen = sorted(queryable)
         else:
             if not isinstance(source_ids, list) or not source_ids:
@@ -584,7 +722,7 @@ class RunService:
             missing = [s for s in chosen if s not in queryable]
             if missing:
                 raise Unprocessable(f"数据源不可用（不存在、不属于该项目或知识库需要重建）：{', '.join(missing)}", code="source_not_ready")
-        if not chosen:
+        if not chosen and mode != "documents":
             raise Unprocessable("项目内没有可查询的数据源", code="no_sources")
         model = self.models.get_chat(body["chat_model_id"]) if body.get("chat_model_id") else self.models.default_chat()
         if model is None:
@@ -609,7 +747,10 @@ class RunService:
                           proposals=_coerce_flag(body.get("rule_proposals")), diagnostics=_coerce_flag(body.get("diagnostics", False)),
                           conversation_key=conversation_key, previous_run_ids=previous_run_ids,
                           collection_policy=body.get("collection_policy"), pasted_blocks=attachments,
-                          request_key=body.get("request_key"), request_identity=request_identity)
+                          request_key=body.get("request_key"), request_identity=request_identity,
+                          mode=mode or ("tables" if not body.get("document_bindings") else "mixed"),
+                          document_bindings=body.get("document_bindings") or [], run_rules=body.get("run_rules") or [],
+                          session_key=body.get("session_key"))
         try:
             from .diagnosis_context import record_source_context
             record_source_context(self.db, run["run_id"], [source for source in source_records if source["id"] in chosen], policy)
@@ -642,6 +783,34 @@ class RunService:
         model_id = body.get("chat_model_id") or parent["chat_model_id"]
         self.models.get_chat(model_id)
         parent_scope = loads(parent["scope_json"], {})
+        # A suspended run is bound to the opaque host session and document
+        # snapshot that created it.  Requiring equality here prevents a run id
+        # copied between sessions from exposing a previous transcript.
+        stored_session = parent_scope.get("session_key")
+        requested_session = body.get("session_key")
+        if stored_session != requested_session and (stored_session is not None or requested_session is not None):
+            raise Conflict("该 run 不属于当前会话", code="snapshot_changed")
+        if body.get("mode") and body["mode"] != parent_scope.get("mode"):
+            raise Conflict("运行模式已变化", code="snapshot_changed")
+        if "source_ids" in body and body["source_ids"] != parent_scope["source_ids"]:
+            raise Conflict("数据源已变化", code="snapshot_changed")
+        requested_bindings = body.get("document_bindings")
+        if requested_bindings is not None and self._admit_document_bindings(requested_bindings) != parent_scope.get("document_bindings", []):
+            raise Conflict("文档范围已变化，不能续跑", code="snapshot_changed")
+        requested_rules = body.get("run_rules")
+        if requested_rules is not None and self._bounded_rules(requested_rules) != parent_scope.get("run_rules", []):
+            raise Conflict("运行规则已变化，不能续跑", code="snapshot_changed")
+        snapshot = parent_scope.get("run_snapshot") or self._run_snapshot(
+            mode=parent_scope.get("mode", "tables"), scope=parent_scope.get("source_ids", []),
+            pinned=loads(parent["knowledge_json"], None),
+            bindings=parent_scope.get("document_bindings", []), rules=parent_scope.get("run_rules", []),
+            session_key=stored_session)
+        if not self._live_snapshot_matches(snapshot, mode=parent_scope.get("mode", "tables"),
+                                           scope=parent_scope.get("source_ids", []),
+                                           bindings=parent_scope.get("document_bindings", []),
+                                           rules=parent_scope.get("run_rules", []),
+                                           session_key=stored_session):
+            raise Conflict("文档或规则范围已变化，不能续跑", code="snapshot_changed")
         # 续跑带来的策略覆盖父 run 的（权限可能在等待期间变了）；缺省沿用父 run 的
         policy = parse_policies(body["table_policy"]) if "table_policy" in body and body["table_policy"] is not None else parse_policies(parent_scope.get("table_policy"))
         run = self._start(
@@ -660,11 +829,13 @@ class RunService:
             collection_policy=body.get("collection_policy") if body.get("collection_policy") is not None else parent_scope.get("collection_policy"),
             pasted_blocks=parent_scope.get("pasted_blocks", []),
             request_key=body.get("request_key"), request_identity=request_identity,
+            mode=parent_scope.get("mode", "tables"), document_bindings=parent_scope.get("document_bindings", []),
+            run_rules=parent_scope.get("run_rules", []), session_key=stored_session,
         )
         self.db.execute("UPDATE runs SET status = 'resumed', finished_at = COALESCE(finished_at, ?) WHERE id = ?", (now_iso(), parent_id))
         return run
 
-    def _start(self, *, project_id: str, scope: list[str], chat_model_id: str, question: str, history: list, client_ref: str | None, parent: str | None, resume_answer: dict | None, table_policy: dict[str, TablePolicy] | None = None, followups: bool = True, chart: bool = True, pinned: dict[str, int] | None = None, owner: str = "", proposals: bool = True, diagnostics: bool = False, conversation_key: str = "", previous_run_ids: list[str] | None = None, collection_policy: dict[str, Any] | None = None, pasted_blocks: list[dict[str, str]] | None = None, request_key: str | None = None, request_identity: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _start(self, *, project_id: str, scope: list[str], chat_model_id: str, question: str, history: list, client_ref: str | None, parent: str | None, resume_answer: dict | None, table_policy: dict[str, TablePolicy] | None = None, followups: bool = True, chart: bool = True, pinned: dict[str, int] | None = None, owner: str = "", proposals: bool = True, diagnostics: bool = False, conversation_key: str = "", previous_run_ids: list[str] | None = None, collection_policy: dict[str, Any] | None = None, pasted_blocks: list[dict[str, str]] | None = None, request_key: str | None = None, request_identity: dict[str, Any] | None = None, mode: str = "tables", document_bindings: list[dict[str, Any]] | None = None, run_rules: list[dict[str, Any]] | None = None, session_key: str | None = None) -> dict[str, Any]:
         with self._lock:
             running = sum(1 for t in self._tasks.values() if not t.done()) + self._starting_runs
             if running >= self.settings.max_concurrent_runs:
@@ -675,7 +846,21 @@ class RunService:
             # bookkeeping lock while this worker waits for that transaction.
             run_id = new_id()
             now = now_iso()
-            scope_json: dict[str, Any] = {"source_ids": scope, "followups": followups, "chart": chart, "diagnostics": diagnostics}
+            mode = mode if mode in ("tables", "documents", "mixed") else "tables"
+            document_bindings = self._admit_document_bindings(document_bindings or [])
+            if mode == "documents":
+                if scope or not document_bindings or not self.document_service.bind(
+                        Scope([]), document_bindings=document_bindings, mode=mode).has_documents:
+                    raise Unprocessable("没有可访问的文档", code="no_documents")
+            run_rules = self._bounded_rules(run_rules)
+            run_snapshot = self._run_snapshot(mode=mode, scope=scope, pinned=pinned,
+                                              bindings=document_bindings, rules=run_rules,
+                                              session_key=session_key)
+            scope_json: dict[str, Any] = {"source_ids": scope, "followups": followups, "chart": chart, "diagnostics": diagnostics,
+                                         "mode": mode, "document_bindings": document_bindings,
+                                         "run_rules": run_rules,
+                                         "run_snapshot": run_snapshot,
+                                         **({"session_key": session_key} if session_key else {})}
             if request_key:
                 scope_json.update(request_key=request_key, request_identity=request_identity)
             if pasted_blocks:
@@ -705,7 +890,7 @@ class RunService:
             )
             with self._lock:
                 loop = self._loop or asyncio.get_running_loop()
-                coro = self._execute(run_id, scope, chat_model_id, question, history, parent, resume_answer, table_policy, followups, pinned, chart, owner, proposals, diagnostics)
+                coro = self._execute(run_id, scope, chat_model_id, question, history, parent, resume_answer, table_policy, followups, pinned, chart, owner, proposals, diagnostics, mode=mode, document_bindings=document_bindings, run_rules=run_rules)
                 try:
                     asyncio.get_running_loop()
                     task = loop.create_task(coro)
@@ -888,7 +1073,7 @@ class RunService:
         self._suspended_cleanup.add(task)
         task.add_done_callback(self._suspended_cleanup.discard)
 
-    def _open_scope(self, scope_ids: list[str], expected_dimension: int | None, table_policy: dict[str, TablePolicy] | None = None, pinned: dict[str, int] | None = None, transcript: list[dict[str, Any]] | None = None) -> Scope:
+    def _open_scope(self, scope_ids: list[str], expected_dimension: int | None, table_policy: dict[str, TablePolicy] | None = None, pinned: dict[str, int] | None = None, transcript: list[dict[str, Any]] | None = None, allow_empty: bool = False) -> Scope:
         """新提问固定活动版本；续跑优先沿用父版本，已回收时改用仍可查询的活动版本。"""
         from contextlib import ExitStack
         from ..sources.kinds import get as source_kind
@@ -942,7 +1127,7 @@ class RunService:
                     scoped.append(source)
                 else:
                     source.dispose()
-            if not scoped:
+            if not scoped and not allow_empty:
                 raise Unprocessable("你在所选数据源里没有可查询的表", code="no_permitted_tables")
             handles.pop_all()  # The returned Scope now owns the retained handles.
             return Scope(scoped, workspace_leases=leases.pop_all())
@@ -973,7 +1158,7 @@ class RunService:
                           if (row := self.db.one("SELECT active_version FROM sources WHERE id=?", (sid,))) is not None}
         return active, embed_client, pinned, self.models.chat_client(chat_model_id), self.models.get_chat(chat_model_id).model
 
-    async def _execute(self, run_id: str, scope_ids: list[str], chat_model_id: str, question: str, history: list, parent: str | None, resume_answer: dict | None, table_policy: dict[str, TablePolicy] | None = None, followups: bool = True, pinned: dict[str, int] | None = None, chart: bool = True, owner: str = "", proposals: bool = True, diagnostics: bool = False) -> None:
+    async def _execute(self, run_id: str, scope_ids: list[str], chat_model_id: str, question: str, history: list, parent: str | None, resume_answer: dict | None, table_policy: dict[str, TablePolicy] | None = None, followups: bool = True, pinned: dict[str, int] | None = None, chart: bool = True, owner: str = "", proposals: bool = True, diagnostics: bool = False, *, mode: str = "tables", document_bindings: list[dict[str, Any]] | None = None, run_rules: list[dict[str, Any]] | None = None) -> None:
         # The Future returned by run_coroutine_threadsafe becomes cancelled
         # before coroutine cleanup finishes. Retain the actual task so a purge
         # can await SQL cursor and workspace disposal.
@@ -1050,16 +1235,27 @@ class RunService:
             if parent and time.monotonic() - self._suspended_since.get(parent, time.monotonic()) >= self.settings.suspended_idle_seconds:
                 self._expire_suspended(parent)
             held = self._take_suspended(parent) if parent else None
-            if held is not None and held[2] == table_policy and all(s.id in scope_ids for s in held[1].sources):
+            stored_run = await self._storage(self.db.one, "SELECT scope_json FROM runs WHERE id=?", (run_id,))
+            stored_identity = loads(stored_run["scope_json"], {}) if stored_run else {}
+            held_snapshot_ok = self._live_snapshot_matches(
+                stored_identity.get("run_snapshot", {}), mode=mode, scope=scope_ids,
+                bindings=document_bindings or [], rules=run_rules or [],
+                session_key=stored_identity.get("session_key"))
+            if not held_snapshot_ok:
+                if held is not None:
+                    await self._storage(held[0].close)
+                    await self._storage(held[1].dispose)
+                raise Conflict("数据范围已变化", code="snapshot_changed")
+            if (held is not None and held[2] == table_policy and all(s.id in scope_ids for s in held[1].sources)
+                    and held_snapshot_ok):
                 runner, scope, _ = held
                 restored = True
             else:
                 if held is not None:
                     await self._storage(held[0].close)
                     await self._storage(held[1].dispose)
-                open_args = (scope_ids, active.dimension, table_policy, pinned)
-                if transcript:
-                    open_args += (transcript,)
+                open_args = (scope_ids, active.dimension, table_policy, pinned,
+                             transcript if transcript else None, mode == "documents")
                 opening = asyncio.create_task(run_in_pool("tools", self._open_scope, *open_args))
                 try:
                     scope = await asyncio.shield(opening)
@@ -1092,7 +1288,8 @@ class RunService:
                 this_record = await self._storage(self.db.one, "SELECT scope_json FROM runs WHERE id=?", (run_id,))
                 previous_policy = loads(parent_record["scope_json"], {}).get("collection_policy")
                 current_policy = loads(this_record["scope_json"], {}).get("collection_policy")
-                if current_policy != previous_policy:
+                if (current_policy != previous_policy or loads(parent_record["scope_json"], {}).get("run_snapshot")
+                        != stored_identity.get("run_snapshot")):
                     # A new collection boundary must not replay old document text,
                     # citations, paged results or prose derived from that text.
                     transcript = [
@@ -1113,15 +1310,25 @@ class RunService:
                                     catalog_column_characters=self.settings.catalog_column_characters,
                                     tool_result_directory=self.settings.data_dir / "tool-results",
                                     tool_result_run_id=loads(run_scope["scope_json"], {}).get("tool_result_run_id", run_id),
-                                    python_workspace=InputAccessPythonWorkspace(self.settings.python_workspace_config))
+                                    python_workspace=InputAccessPythonWorkspace(self.settings.python_workspace_config),
+                                    mode=mode, run_rules=run_rules or [])
             else:
                 runner._embed = question_embedding(embed_client, self.settings.query_embed_timeout_s)
+            # Clarification restoration and freshly opened runners use the
+            # same host-selected mode/rule snapshot.
+            runner.run_mode = mode
+            runner.mode = mode
+            runner.run_rules = list(run_rules or [])
             runner.result_pages.pasted_file_settings = self.settings
             current_run = await self._storage(self.db.one, "SELECT project_id,scope_json FROM runs WHERE id=?", (run_id,))
             current_identity = loads(current_run["scope_json"], {})
+            runner.result_pages.run_snapshot = current_identity.get("run_snapshot", {})
             document_service = getattr(self, "document_service", None)
             if document_service is not None:
-                runner.documents = await runner.threads.run(document_service.bind, scope, current_identity.get("collection_policy"), question)
+                runner.documents = await runner.threads.run(document_service.bind, scope, current_identity.get("collection_policy"), question,
+                                                             document_bindings=document_bindings or [], mode=mode)
+                if document_bindings:
+                    runner.result_pages.check_document_snapshot = runner.documents.check_snapshot
                 if runner.documents.has_documents and parent and not restored:
                     visible_results = {message.get("tool_call_id"): message.get("content", "") for message in transcript or [] if message.get("role") == "tool"}
                     for call in prior_calls:
@@ -1134,8 +1341,12 @@ class RunService:
             runner.historical_results_unavailable = []
             for prior in await self._storage(self._history_runs, current_identity.get("previous_run_ids", []), current_run["project_id"], owner, current_identity.get("conversation_key", ""), unavailable=runner.historical_results_unavailable):
                 prior_scope = loads(prior["scope_json"], {})
+                current_snapshot = current_identity.get("run_snapshot", {})
+                prior_snapshot = prior_scope.get("run_snapshot", {})
+                snapshots_match = bool(current_snapshot and prior_snapshot and current_snapshot == prior_snapshot)
                 if (sorted(prior_scope.get("source_ids", [])) != sorted(scope_ids)
-                        or loads(prior["knowledge_json"], {}) != knowledge):
+                        or loads(prior["knowledge_json"], {}) != knowledge
+                        or not snapshots_match):
                     runner.historical_results_unavailable.append("Earlier saved results are unavailable in the current data scope; query again if needed.")
                     continue
                 namespace = prior_scope.get("tool_result_run_id") or prior["id"]
@@ -1182,7 +1393,7 @@ class RunService:
                           diagnostics=diagnostics, run_id=run_id, on_diagnostic=(lambda record: delivery.defer(self._save_diagnostic, record)) if diagnostics else None,
                           on_raw_diagnostic=(lambda record: delivery.defer(self._save_raw_diagnostic, record)) if diagnostics else None,
                           session_restored=restored if parent else True,
-                          pasted_blocks=current_identity.get("pasted_blocks", []),
+                          pasted_blocks=current_identity.get("pasted_blocks", []), mode=mode,
                           on_usage=account_usage, defer_auxiliary=True),
                 emit, lambda: run_id in self._cancel,
             )
@@ -1198,7 +1409,12 @@ class RunService:
                     job = await self._storage(self.exports.for_frame, run_id, frame.frame_id)
                     if job:
                         meta["export"] = job
-                payload = {**result.answer, "frames": frames_meta, "tool_calls": result.tool_calls, "served_model": model_name, "elapsed_ms": elapsed, "token_usage": result.usage, "reasoning": result.reasoning, "knowledge": knowledge}
+                payload = {**result.answer, "frames": frames_meta, "tool_calls": result.tool_calls, "served_model": model_name, "elapsed_ms": elapsed, "token_usage": result.usage, "reasoning": result.reasoning, "knowledge": knowledge,
+                           "mode": mode, "sql": None if mode == "documents" else result.answer.get("sql"),
+                           "csv": None if mode == "documents" else result.answer.get("csv"),
+                           "used_sources": result.answer.get("used_sources", []),
+                           "applied_rules": result.answer.get("applied_rules", []),
+                           "citations": result.answer.get("citations", [])}
                 await self._storage(self.db.execute, "UPDATE runs SET status='done', finished_at=?, served_model=?, elapsed_ms=?, token_usage_json=?, transcript_json=NULL WHERE id=?", (now_iso(), model_name, elapsed, usage_json, run_id))
                 background = getattr(result, "background", None)
                 if background is not None:

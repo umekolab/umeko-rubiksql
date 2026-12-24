@@ -374,6 +374,7 @@ class Bridge(AdminMixin, QueryMixin):
         self.token = secrets.token_urlsafe(32)
         self.closing = threading.Event()
         self.importing = set()
+        self.document_imports = 0
         # Excel decoding is Python-heavy. Bound competing decoders so the
         # daemon can continue servicing health and MCP requests during imports.
         self.conversions = threading.BoundedSemaphore(2)
@@ -575,6 +576,29 @@ class Bridge(AdminMixin, QueryMixin):
                 source_ids.update(session.get('past_sources', []))
             result = dict(deleted_sources=len(source_ids), purged_runs=len(run_ids),
                           purged_jobs=0, purged_diagnoses=0, removed_files=0, deferred_deletes=[])
+            # A pure-document session has no SQL project.  Purge its bridge
+            # container and staged short-path files independently so Global
+            # and Project knowledge remains untouched.
+            from knowledge_store import mark_deleting, purge_owner
+            container_ids = mark_deleting(self.root, 'session', session_id)
+            for container_id in container_ids:
+                if getattr(self, 'url', None) and self.started.is_set():
+                    try:
+                        self.api('/document-containers/' + container_id, method='DELETE')
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code != 404:
+                            raise
+                docs = (self.root / 'docs' / container_id).resolve()
+                if self.root.resolve() not in docs.parents:
+                    raise ValueError('Unexpected document staging path')
+                try:
+                    if docs.exists():
+                        import shutil
+                        shutil.rmtree(docs)
+                        result['removed_files'] += 1
+                except OSError:
+                    result['deferred_deletes'].append(str(docs))
+            purge_owner(self.root, 'session', session_id)
             if project_id:
                 if not self.started.wait(15) or self.failed or not getattr(self, 'url', None):
                     raise RuntimeError(START_ERROR)
@@ -765,6 +789,8 @@ class Bridge(AdminMixin, QueryMixin):
 
     def _embed_busy(self):
         """Cheap relay callback preventing unload during engine work."""
+        if getattr(self, 'document_imports', 0):
+            return True
         if not getattr(self, 'url', None) or self.closing.is_set():
             return True
         try:
@@ -1408,7 +1434,7 @@ class Bridge(AdminMixin, QueryMixin):
                 all_rows.extend(item['files'].values())
             all_rows += [r['pending_rebuild'] for r in all_rows if r.get('pending_rebuild')]
             all_rows = [r for r in all_rows if r.get('state') != 'paused']
-            if self.importing or any(not row.get('error') and
+            if self.importing or self.document_imports or any(not row.get('error') and
                     (not row['ready'] or (not row['starter_done'] and not
                      (switch and row.get('starter') in ('failed','none') and row.get('retry_at')
                       and not row.get('awaiting_refresh'))))

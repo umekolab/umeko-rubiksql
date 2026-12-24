@@ -11,6 +11,7 @@ from ..concurrency.pools import run_in_pool, save_in_pool
 from ..errors import Conflict, NotFound
 
 router = APIRouter(prefix='/v1/sources/{source_id}', dependencies=[Auth])
+container_router = APIRouter(prefix='/v1', dependencies=[Auth])
 
 
 class AccessIn(BaseModel):
@@ -36,6 +37,7 @@ class ImportIn(BaseModel):
     paths: list[str] = Field(default_factory=list)
     upload_id: str | None = None
     upload_ids: list[str] | None = None
+    replace_missing: bool = True
 
 
 class SearchIn(AccessIn):
@@ -83,7 +85,7 @@ def rename(source_id: str, collection_id: str, body: CollectionPatch, svc: Servi
 
 @router.delete('/document-collections/{collection_id}', status_code=204)
 def delete(source_id: str, collection_id: str, svc: Services = Depends(services)):
-    with svc.documents.lock:
+    with svc.documents.store._mutation_lock(source_id, collection_id), svc.documents.lock:
         if any(j['status'] in ('queued', 'running') for j in svc.documents.list_jobs(source_id, collection_id)['jobs']):
             raise Conflict('请等待正在运行的文档任务结束')
         svc.documents.store.delete_collection(source_id, collection_id)
@@ -92,6 +94,56 @@ def delete(source_id: str, collection_id: str, svc: Services = Depends(services)
 @router.post('/document-collections/{collection_id}/imports', status_code=202)
 async def start_import(source_id: str, collection_id: str, body: ImportIn, svc: Services = Depends(services)):
     return await svc.documents.start_import(source_id, collection_id, **body.model_dump())
+
+
+class ContainerIn(BaseModel):
+    container_id: str
+    logical_source_id: str | None = None
+    use_model_metadata: bool = False
+
+
+class ContainerDocumentIn(BaseModel):
+    target_collection_id: str | None = None
+    path: str
+    document_id: str | None = None
+    display_name: str | None = None
+
+
+@container_router.post('/document-containers', status_code=201)
+def create_container(body: ContainerIn, svc: Services = Depends(services)):
+    return svc.documents.ensure_container(body.container_id,
+        logical_source_id=body.logical_source_id, use_model_metadata=body.use_model_metadata)
+
+
+@container_router.get('/document-containers/{container_id}/documents')
+def list_container_documents(container_id: str, svc: Services = Depends(services)):
+    return {'documents': svc.documents.list_container_documents(container_id)}
+
+
+@container_router.post('/document-containers/{container_id}/collections/{collection_id}/documents', status_code=202)
+async def append_container_document(container_id: str, collection_id: str, body: ContainerDocumentIn,
+                                    svc: Services = Depends(services)):
+    return await run_in_pool('builds', svc.documents.put_document, container_id, collection_id,
+                             body.path, body.document_id, body.display_name, replace=False)
+
+
+@container_router.put('/document-containers/{container_id}/collections/{collection_id}/documents/{document_id}')
+async def replace_container_document(container_id: str, collection_id: str, document_id: str,
+                                     body: ContainerDocumentIn, svc: Services = Depends(services)):
+    return await run_in_pool('builds', svc.documents.put_document, container_id, collection_id,
+                             body.path, document_id, body.display_name, replace=True,
+                             target=body.target_collection_id)
+
+
+@container_router.delete('/document-containers/{container_id}/collections/{collection_id}/documents/{document_id}', status_code=204)
+def delete_container_document(container_id: str, collection_id: str, document_id: str,
+                              svc: Services = Depends(services)):
+    svc.documents.delete_container_document(container_id, collection_id, document_id)
+
+
+@container_router.delete('/document-containers/{container_id}', status_code=204)
+def delete_document_container(container_id: str, svc: Services = Depends(services)):
+    svc.documents.delete_container(container_id)
 
 
 @router.get('/document-collections/{collection_id}/imports')

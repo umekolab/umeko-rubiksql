@@ -74,6 +74,19 @@ def weights():
     return zip_tree(root, WEIGHTS, [MODEL + "/" + k for k in FILES])
 
 
+def write_capabilities(stage, root):
+    # Read the staged literals without importing the runtime or its SDK dependencies.
+    import ast
+    fields = {"VERSION": "bridge_version", "PROTOCOL_VERSION": "protocol_version",
+              "CAPABILITIES": "capabilities", "DOCUMENT_FORMATS": "document_formats"}
+    tree = ast.parse((stage / "umeko-bridge/contract.py").read_text(encoding="utf8"))
+    values = {fields[t.id]: ast.literal_eval(node.value) for node in tree.body
+              if isinstance(node, ast.Assign) for t in node.targets
+              if isinstance(t, ast.Name) and t.id in fields}
+    require(len(values) == len(fields), "incomplete bridge capabilities")
+    (root / "capabilities.json").write_text(json.dumps(values, indent=2), encoding="utf8")
+
+
 def engine(name):
     require(sys.version_info[:3] == (3, 11, 9) and sys.platform == "win32" and sys.maxsize > 2**32, sys.version)
     stage = Path("build/stage/apps").resolve()
@@ -86,6 +99,7 @@ def engine(name):
     env = dict(os.environ, PYTHON_DOTENV_DISABLED="1", PYTHONPATH=str(src))
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", str(stage / "umeko-bridge/rubik.spec")], env=env, check=True)
     root = Path("dist/rubik")
+    write_capabilities(stage, root)
     import pefile
     from xml.etree import ElementTree
     with pefile.PE(str(root / "rubik.exe")) as pe:
@@ -99,7 +113,7 @@ def engine(name):
     print("PE activeCodePage UTF-8, msvcp140.dll, vcruntime140.dll verified")
     require((root / "_internal/rubik_engine/.build_version").read_text() == utc, "build time")
     subprocess.run([str(root / "rubik.exe"), "--sqlite-smoke"], env=env, check=True, timeout=90)
-    return zip_tree(root, name, [ENGINE_PATH["engine"]])
+    return zip_tree(root, name, [ENGINE_PATH["engine"], "rubik/capabilities.json"])
 
 
 def validate(doc, version):

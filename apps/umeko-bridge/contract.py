@@ -12,7 +12,11 @@ from mcp.types import CallToolResult, TextContent
 
 import rubik
 
-VERSION='0.3.0'
+VERSION = '0.4.0'
+PROTOCOL_VERSION = 4
+CAPABILITIES = ['scopes_v3', 'schema_v1', 'lazy_stdio', 'history_v1', 'documents_v1',
+                'document_only_runs_v1', 'knowledge_v1', 'history_v2']
+DOCUMENT_FORMATS = ['docx', 'md', 'txt', 'pdf', 'html', 'htm', 'eml']
 
 
 class Record(BaseModel):
@@ -32,7 +36,7 @@ class FileInfo(Record):
 
 class Versions(Record):
     engine: str | None
-    bridge: Literal['0.3.0']
+    bridge: str
     schema_version: int | None = Field(alias='schema')
     embed_model: str
 

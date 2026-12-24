@@ -206,7 +206,8 @@ class ToolRunner:
                  owner: str = "", proposals: bool = True, on_export: Callable | None = None, on_frame: Callable | None = None,
                  catalog_column_characters: int = DEFAULT_CATALOG_COLUMN_CHARACTERS,
                  tool_result_directory=None, tool_result_run_id: str = "",
-                 python_workspace=None, on_python_export: Callable | None = None, documents=None) -> None:
+                 python_workspace=None, on_python_export: Callable | None = None, documents=None,
+                 mode: str | None = None, run_rules: list[dict[str, Any]] | None = None) -> None:
         self.scope, self._embed = scope, embed
         #: 提问人的规则归属键：检索只看得到这个人保存的规则和数据源本身的规则
         self.owner = owner
@@ -215,8 +216,11 @@ class ToolRunner:
         self.python_workspace = python_workspace
         self.on_python_export = on_python_export
         self.documents = documents
+        self.mode = mode
+        self.run_rules = list(run_rules or [])
         from ..documents.tools import DocumentCitationNumbers, SqlEntityEvidence
         self.document_entities = SqlEntityEvidence()
+        self.used_documents = {}
         self.document_citation_numbers = DocumentCitationNumbers(scope.sources[0].id if len(scope.sources) == 1 else None)
         self._python_lock = asyncio.Lock()
         #: finish 能否带规则草稿：提问人有账号且不是经分享链接提问的访客
@@ -408,6 +412,10 @@ class ToolRunner:
 
     async def call(self, name: str, args: dict[str, Any]) -> ToolOutcome:
         """Collect diagnostics beside tool data; model-visible content is unchanged."""
+        if self.mode == "documents":
+            from ..documents.tools import DOCUMENT_TOOL_NAMES
+            if name not in DOCUMENT_TOOL_NAMES | {"read_tool_result", "ask_user", "finish"}:
+                return ToolOutcome(_dump({"error": "tool unavailable in document-only mode"}), "文档模式不支持该工具", False, error="tool_unavailable")
         from rubiksql_hb.observation import STAGE_OBSERVER
         with collect_tool_timing() as stages:
             token = STAGE_OBSERVER.set(record_timing)
@@ -541,6 +549,8 @@ class ToolRunner:
 
     async def _timed_call(self, name: str, args: dict[str, Any]) -> ToolOutcome:
         from ..documents.tools import DOCUMENT_TOOL_NAMES, model_document_result
+        if self.mode == "documents" and name not in DOCUMENT_TOOL_NAMES | {"read_tool_result", "ask_user", "finish"}:
+            return ToolOutcome(_dump({"error": "tool unavailable in document-only mode"}), "文档模式不支持该工具", False, error="tool_unavailable")
         if name in DOCUMENT_TOOL_NAMES:
             if self.documents is None or not self.documents.has_documents:
                 return ToolOutcome(_dump({"error": "unknown tool"}), "未知工具", False, error="unknown_tool")
@@ -552,6 +562,11 @@ class ToolRunner:
                 else:
                     function = self.documents.read
                 result = await self.threads.run(function, **params)
+                for chunk in result.get("chunks", []):
+                    did = chunk.get("doc_id") or chunk.get("document_id") or result.get("id")
+                    if did:
+                        self.used_documents[did] = (chunk.get("display_name") or result.get("display_name")
+                                                    or chunk.get("path") or did)
                 result = model_document_result(name, result, citation_numbers=self.document_citation_numbers,
                                                query=params.get('query'))
                 return self.bound_outcome(name, ToolOutcome(_dump(result), name, result=result))
@@ -1397,7 +1412,7 @@ class ToolRunner:
         frame = self.frames.get(evidence_frame_id or "")
         if frame is None or frame.row_count == 0:
             frame = next((f for f in reversed(self.frames.values()) if f.row_count > 0), None)
-        if frame is None and not self.ask_first and self.ask_refusals < MAX_ASK_REFUSALS:
+        if self.mode != "documents" and frame is None and not self.ask_first and self.ask_refusals < MAX_ASK_REFUSALS:
             # 打回给模型，用户看不到（循环不发 tool.call / tool.result）。有上限：超过就带着「没有证据」放行。
             self.ask_refusals += 1
             return ToolOutcome(text=NO_EVIDENCE_GUIDANCE, summary="澄清被打回：没有证据", ok=False, error="no_evidence")
@@ -1416,7 +1431,7 @@ class ToolRunner:
         """Keep finish state on the loop while reading an optional proposal on its worker."""
         description_proposal = args.pop("description_proposal", None)
         outcome = self.tool_finish(**args)
-        if outcome.ok and self.offers_rules and description_proposal is not None:
+        if self.mode != "documents" and outcome.ok and self.offers_rules and description_proposal is not None:
             description = await self.threads.run(self._description_proposal, description_proposal)
             if description:
                 outcome.extra["description_proposal"] = description
@@ -1424,7 +1439,8 @@ class ToolRunner:
 
     def tool_finish(self, answer_markdown: str, followups: list[str] | None = None, chart: dict[str, Any] | None = None,
                     rule_proposal: dict[str, Any] | None = None, description_proposal: dict[str, Any] | None = None,
-                    main_frame_id: str | None = None, citations: list[dict[str, Any]] | None = None) -> ToolOutcome:
+                    main_frame_id: str | None = None, citations: list[dict[str, Any]] | None = None,
+                    referenced_rule_ids: list[str] | None = None) -> ToolOutcome:
         if not isinstance(answer_markdown, str):
             raise TypeError("answer_markdown 必须是字符串，请修正 finish 参数后重试")
         answer = (answer_markdown or "").strip()
@@ -1441,16 +1457,19 @@ class ToolRunner:
             self.last_submission = {"main_frame_id": main_frame_id}
         clean_followups = [str(f).strip() for f in (followups or []) if str(f).strip()]
         proposal = rule_draft(rule_proposal) if self.offers_rules else None
-        outcome = self._finish(answer, clean_followups, chart)
+        outcome = self._finish(answer, clean_followups, None if self.mode == "documents" else chart)
         if outcome.ok and citations is not None:
             if self.documents is None or not self.documents.has_documents:
                 raise ValueError("document citations are unavailable in this question scope")
             if not isinstance(citations, list) or any(not isinstance(citation, dict) for citation in citations):
                 raise TypeError("citations must be a list of document references")
             outcome.extra["citations"] = citations
+        if outcome.ok and referenced_rule_ids is not None:
+            allowed = {str(row.get("id")) for row in self.run_rules if isinstance(row, dict) and row.get("id") is not None}
+            outcome.extra["referenced_rule_ids"] = [str(value) for value in referenced_rule_ids if str(value) in allowed]
         if outcome.ok and proposal:
             outcome.extra["rule_proposal"] = proposal
-        if outcome.ok and self.offers_rules:
+        if self.mode != "documents" and outcome.ok and self.offers_rules:
             description = self._description_proposal(description_proposal)
             if description:
                 outcome.extra["description_proposal"] = description

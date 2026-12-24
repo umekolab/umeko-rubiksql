@@ -144,6 +144,8 @@ PRODUCT_TOOL_DEFS = [
                 "y": {"type": "array", "items": {"type": "string"}},
                 "requested": {"type": "boolean"},
             }, "required": ["kind"]},
+            "referenced_rule_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 100,
+                                    "description": "IDs of active run rules explicitly used in the answer."},
         }, "required": ["answer_markdown", "followups", "chart"]},
     }},
 ]
@@ -189,7 +191,7 @@ _ES_DATE_COUNT_TOOL = {"type": "function", "function": {
 
 
 def tools_for(*, followups: bool = True, chart: bool = True, multisource: bool = False, ask_first: bool = False, remember: bool = False,
-              sources: list[Any] | None = None, python_workspace: bool = False) -> list[dict]:
+              sources: list[Any] | None = None, python_workspace: bool = False, mode: str | None = None) -> list[dict]:
     """main 的 15 个 + 两个产品工具；宿主注入参数只作用于 main 的工具。
 
     追问 / 图表开关关闭时从 `finish` 的参数里去掉 `followups` / `chart`（模型不知道有这回事）。
@@ -198,7 +200,15 @@ def tools_for(*, followups: bool = True, chart: bool = True, multisource: bool =
     ``remember``：提问人有账号（能保存自己的规则）时，finish 多一个可选的 ``rule_proposal``。
     ``sources``：只给支持会话临时表的 SQLite 源提供 save_sql_as_table；多源时限定其 db_id。
     """
-    tools = copy.deepcopy(TOOLS)
+    # Document-only runs have a deliberately small contract. Keep this branch
+    # here so the normal table tool schema remains byte-for-byte compatible.
+    if mode == "documents":
+        followups = False
+        chart = False
+        from ..documents.tools import _TOOLS as _DOCUMENT_TOOLS
+        tools = copy.deepcopy(_DOCUMENT_TOOLS)
+    else:
+        tools = copy.deepcopy(TOOLS)
     if sources is not None:
         from ..sources import kinds
 
@@ -254,6 +264,29 @@ def tools_for(*, followups: bool = True, chart: bool = True, multisource: bool =
             parameters["required"] = [key for key in parameters["required"] if key in parameters["properties"]]
     for tool in tools:
         tool["function"]["description"] += " Final model text has a 16 KiB UTF-8 envelope; a saved page supplies exact read_tool_result continuation arguments. All raw returned fields and original rendered text remain readable; original query offsets are separate from saved-result offsets."
+    if mode == "documents":
+        product = [tool for tool in product if tool["function"]["name"] in {"ask_user", "finish", "read_tool_result"}]
+        python_workspace = False
+        for tool in tools:
+            name = tool["function"]["name"]
+            if name == "search_documents":
+                tool["function"]["description"] = "Search the permitted document chunks with hybrid ranking. Results include document and chunk identifiers, page information, and text for citations."
+                params = tool["function"]["parameters"]
+                params["properties"].pop("entities", None)
+            elif name == "read_document":
+                tool["function"]["description"] = "Read a permitted document or chunk and verify exact text for citations."
+        for tool in product:
+            name = tool["function"]["name"]
+            if name == "ask_user":
+                tool["function"]["description"] = "Ask the user to resolve a material ambiguity that the permitted documents do not settle."
+            elif name == "finish":
+                tool["function"]["description"] = "Submit the final answer with verbatim document citations."
+                fields = tool["function"]["parameters"]["properties"]
+                for field in ("description_proposal", "main_frame_id", "chart"):
+                    fields.pop(field, None)
+                fields["answer_markdown"]["description"] = "Cite verified document passages using their [n] markers."
+            elif name == "read_tool_result":
+                tool["function"]["description"] = "Continue a saved document-tool result without repeating retrieval. Follow the supplied continuation arguments exactly."
     return tools + product + ([copy.deepcopy(PYTHON_TOOL)] if python_workspace else [])
 
 

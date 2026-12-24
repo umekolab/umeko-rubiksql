@@ -411,6 +411,51 @@ class Service:
                                          body.get('export_dir', MISSING),
                                          body.get('read_scopes', MISSING)), 200
 
+        # Canonical rules and document metadata are owned by the bridge.  GET
+        # paths deliberately avoid ensure_bridge so they remain cold-readable.
+        special = re.fullmatch(r'/admin/(sessions|scopes)/([^/]+)/(documents|rules|library)(?:/([^/]+))?', path)
+        if special:
+            group, owner, resource, item_id = special.groups()
+            kind = 'session' if group == 'sessions' else ('global' if owner == 'global' else 'project')
+            validate_owner(kind, owner)
+            from knowledge_store import list_rules, create_rule, update_rule, delete_rule, library
+            if resource == 'documents':
+                from doc_admin import list_for, add, replace, remove
+                if method == 'GET' and item_id is None:
+                    return {'scope_id': owner, 'kind': kind, 'documents': list_for(root, kind, owner)}, 200
+                bridge = self.ensure_bridge() if method != 'GET' else self.bridge
+                if method == 'POST' and item_id is None:
+                    return add(root, bridge, kind, owner, body), 202
+                if method == 'PUT' and item_id:
+                    try:
+                        return replace(root, bridge, kind, owner, item_id, body), 202
+                    except KeyError:
+                        raise AdminError(404, {'error': 'document_not_found'})
+                if method == 'DELETE' and item_id:
+                    try:
+                        return remove(root, bridge, kind, owner, item_id), 200
+                    except KeyError:
+                        raise AdminError(404, {'error': 'document_not_found'})
+                raise ValueError('invalid document operation')
+            if resource == 'rules':
+                if method == 'GET' and item_id is None:
+                    return {'scope_id': owner, 'kind': kind, 'rules': list_rules(root, kind, owner)}, 200
+                if method == 'POST' and item_id is None:
+                    return create_rule(root, kind, owner, body), 201
+                if method == 'PUT' and item_id:
+                    result = update_rule(root, kind, owner, item_id, body)
+                    if result is None:
+                        raise AdminError(404, {'error': 'rule_not_found'})
+                    return result, 200
+                if method == 'DELETE' and item_id:
+                    if not delete_rule(root, kind, owner, item_id):
+                        raise AdminError(404, {'error': 'rule_not_found'})
+                    return {'deleted_rule_id': item_id}, 200
+                raise ValueError('invalid rule operation')
+            if method == 'GET' and item_id is None:
+                return library(root, kind, owner), 200
+            raise ValueError('invalid library operation')
+
         match = re.fullmatch(r'/admin/(sessions|scopes)/([^/]+)/(history|sources)(?:/([^/]+)(?:/(schema|rebuild))?)?', path)
         if not match:
             raise ValueError('invalid route')
@@ -785,6 +830,7 @@ async def daemon(host_managed=False):
                 response=JSONResponse(dict(pid=info['pid'], started=info['started'],
                                            exiting=exiting, shared=host_managed))
                 return await response(scope, receive, send)
+            from contract import CAPABILITIES, DOCUMENT_FORMATS, PROTOCOL_VERSION
             bridge=service.bridge
             engine_health={}
             if bridge and getattr(bridge,'url',None):
@@ -794,7 +840,8 @@ async def daemon(host_managed=False):
                     engine_health={}
             response=JSONResponse(dict(pid=info['pid'],started=info['started'],exiting=exiting,
                 shared=host_managed,
-                capabilities=['scopes_v3','schema_v1','lazy_stdio','history_v1'],
+                capabilities=CAPABILITIES, document_formats=DOCUMENT_FORMATS,
+                protocol_version=PROTOCOL_VERSION,
                 max_home_length=MAX_HOME_LENGTH,max_hb_home_length=MAX_HB_HOME_LENGTH,
                 code_page=code_page(),endpoint_checks=getattr(service.bridge,"endpoint_checks",0),
                 embed_running=bool(getattr(getattr(bridge,'relay',None),'embed_proc',None)
@@ -839,7 +886,7 @@ async def daemon(host_managed=False):
         elif request.url.path.startswith('/admin/'):
             from scope_admin import AdminError
             try:
-                raw = await request.body() if request.method == 'POST' else b''
+                raw = await request.body() if request.method in ('POST', 'PUT', 'PATCH') else b''
                 body = json.loads(raw) if raw else {}
                 if not isinstance(body, dict):
                     raise ValueError('invalid body')

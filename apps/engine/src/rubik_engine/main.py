@@ -51,6 +51,7 @@ def build_services(settings: Settings, db: Database) -> Services:
     models = ModelService(db, secrets, settings, workspaces=workspaces)
     catalog = CatalogService(db, secrets, settings, workspaces, UploadStore(settings), models)
     documents = DocumentService(settings, catalog, models)
+    catalog.attach_documents(documents)
     runs = RunService(db, settings, models, workspaces, catalog)
     runs.document_service = documents
     user_rules = UserRules(catalog, workspaces, models)
@@ -177,7 +178,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None, *, 
             response.headers["X-Request-Id"] = rid
         return response
 
-    for router in (routes_system.router, routes_models.router, routes_catalog.router, routes_runs.router, routes_jobs.router, routes_knowledge.router, routes_admin_diagnoses.router, routes_documents.router, routes_dashboard.router, routes_dashboards.router):
+    for router in (routes_system.router, routes_models.router, routes_catalog.router, routes_runs.router, routes_jobs.router, routes_knowledge.router, routes_admin_diagnoses.router, routes_documents.router, routes_documents.container_router, routes_dashboard.router, routes_dashboards.router):
         app.include_router(router)
     if console:
         mount_console(app, settings.api_token, services.catalog, services.runs.workspaces)

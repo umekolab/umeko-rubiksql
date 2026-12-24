@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import os
 import time
+import hashlib
+import hmac
 from pathlib import Path
 import sys
 
@@ -101,6 +103,126 @@ class QueryMixin:
             rows = [r for r in rows if r.get("scope") == scope]
         return rows
 
+    def _knowledge_owners(self):
+        session = self._active_session()
+        if not session:
+            return []
+        owners = [("session", session["session_id"], 3)]
+        for entry in session.get("read_scopes", []):
+            if isinstance(entry, str):
+                entry = dict(kind="global" if entry == "global" else "project", id=entry)
+            kind = entry.get("kind")
+            if kind in ("global", "project"):
+                owners.append((kind, entry["id"], 1 if kind == "global" else 2))
+        return owners
+
+    def _visible_document_rows(self):
+        if not (self.root / "knowledge.sqlite3").is_file():
+            return []
+        from knowledge_store import list_documents
+        return [dict(doc, is_document=True, ready=True, scope=kind, scope_id=owner,
+                     name=doc["display_name"], engine_id=None, source_id=None)
+                for kind, owner, _ in self._knowledge_owners()
+                for doc in list_documents(self.root, kind, owner)]
+
+    def _document_bindings(self, *, row=None, sql_source=None):
+        docs = self._visible_document_rows()
+        if row and row.get("is_document"):
+            docs = [d for d in docs if d.get("container_id") == row.get("container_id") and
+                    d.get("collection_id") == row.get("collection_id")]
+        elif sql_source is not None:
+            docs = [d for d in docs if d.get("logical_source_id") in (None, sql_source)]
+        bindings = {}
+        for doc in docs:
+            cid, col = doc.get("container_id"), doc.get("collection_id")
+            if not cid or not col:
+                continue
+            item = bindings.setdefault(cid, {"container_id": cid, "collection_ids": [], "revision": doc.get("container_revision", 1)})
+            if col not in item["collection_ids"]:
+                item["collection_ids"].append(col)
+            item["revision"] = max(item.get("revision", 1), doc.get("container_revision", 1))
+        for item in bindings.values():
+            item["collection_ids"].sort()
+        return sorted(bindings.values(), key=lambda item: item["container_id"])
+
+    def _authorized_bindings(self, requested, *, row=None, sql_source=None):
+        permitted = self._document_bindings(row=row, sql_source=sql_source)
+        if not requested:
+            return permitted
+        allowed = {str(item.get("container_id")): set(item.get("collection_ids") or ())
+                   for item in permitted}
+        result = []
+        for item in requested:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("container_id") or "")
+            if cid not in allowed:
+                continue
+            cols = [c for c in item.get("collection_ids", ()) if c in allowed[cid]]
+            if not cols:
+                continue
+            result.append({"container_id": cid, "collection_ids": cols,
+                           "revision": item.get("revision", next((x.get("revision", 1) for x in permitted if str(x.get("container_id")) == cid), 1))})
+        return result
+
+    def _validate_run_snapshot(self, descriptor):
+        if not isinstance(descriptor, dict):
+            return True
+        expected_session = descriptor.get("session_key") or descriptor.get("session_id")
+        if expected_session and expected_session != self._session_id():
+            return False
+        if descriptor.get("mode"):
+            logical = descriptor.get("source_id")
+            bindings = self._document_bindings(sql_source=logical or "__documents__")
+            if bindings != descriptor.get("document_bindings", []):
+                return False
+            current = self._resolved_rules({"source_id": logical})
+            revisions = [{"id": rule["id"], "revision": rule["revision"]} for rule in current]
+            if revisions != descriptor.get("rule_revisions", []):
+                return False
+        return True
+
+    def _resolved_rules(self, row):
+        """Select rules only from the caller and its registered read scopes."""
+        if not (self.root / "knowledge.sqlite3").is_file():
+            return []
+        from knowledge_store import list_rules
+        owners = self._knowledge_owners()
+        selected = {row.get("logical_source_id") or row.get("source_id")}
+        result = []
+        for kind, oid, rank in owners:
+            if not oid:
+                continue
+            values = list_rules(self.root, kind, oid)
+            for item in values:
+                if not item.get("enabled", 1):
+                    continue
+                target = item.get("logical_source_id")
+                if target is not None and target not in selected:
+                    continue
+                item = dict(item)
+                item.update(scope=kind, scope_id=oid, _owner_rank=rank,
+                            _specificity=1 if target else 0)
+                result.append(item)
+        # A keyed rule has one effective winner.  Target-specific rules have
+        # priority over scope-wide rules, then session/project/global.
+        winners = {}
+        unkeyed = []
+        for item in result:
+            key = item.get("rule_key")
+            if not key:
+                unkeyed.append(item)
+                continue
+            old = winners.get(key)
+            if old is None or (item["_specificity"], item["_owner_rank"]) > (old["_specificity"], old["_owner_rank"]):
+                winners[key] = item
+        final = unkeyed + list(winners.values())
+        for item in final:
+            item.pop("_owner_rank", None)
+            item.pop("_specificity", None)
+            item.pop("triggers_json", None)
+        return final
+
     @staticmethod
     def _candidate(row):
         return {
@@ -134,6 +256,19 @@ class QueryMixin:
         if run_id is not None:
             descriptor = self.state.get("runs", {}).get(run_id)
             if isinstance(descriptor, dict):
+                if descriptor.get("mode") == "documents":
+                    bindings = descriptor.get("document_bindings") or []
+                    for item in bindings:
+                        if not isinstance(item, dict):
+                            continue
+                        match = next((r for r in self._visible_document_rows()
+                                      if r.get("container_id") == item.get("container_id") and
+                                      (not item.get("collection_ids") or r.get("collection_id") in item.get("collection_ids")) and
+                                      r.get("ready")), None)
+                        if match:
+                            match["document_bindings"] = bindings
+                            return match, None
+                    return None, None
                 matches = [r for r in rows if r.get("engine_id") == descriptor.get("engine_id")
                            and r.get("scope") == descriptor.get("scope")
                            and r.get("scope_id") == descriptor.get("scope_id")]
@@ -206,37 +341,75 @@ class QueryMixin:
         return result
 
     def ask(self, question, source=None, run_id=None, folder=None, call=None, *, scope=None,
-            export_dir=None):
+            export_dir=None, mode=None, document_bindings=None, run_rules=None,
+            session_key=None):
         from rubik import START_ERROR, CLARIFY_ERROR, SOURCE_ERROR, ASK_ERROR
         started = time.perf_counter()
         self.started.wait()
         self.available.wait()
         row = sid = None
+        output = {}
         with self.mutex:
             if self.failed or self.closing.is_set():
                 output = dict(status=START_ERROR)
             else:
-                row, ambiguity = self._resolve_row(source, scope=scope, run_id=run_id)
-                if ambiguity:
+                descriptor = self.state.get("runs", {}).get(run_id) if run_id else None
+                invalid_snapshot = bool(run_id and isinstance(descriptor, dict) and not self._validate_run_snapshot(descriptor))
+                row, ambiguity = (None, None) if invalid_snapshot else self._resolve_row(source, scope=scope, run_id=run_id)
+                if invalid_snapshot:
+                    output = dict(status=CLARIFY_ERROR, error_code="snapshot_changed")
+                elif (source is None and not run_id
+                      and not any(self._state(r) != "failed" for r in self._find_visible(scope=scope))
+                      and (general := [d for d in self._visible_document_rows() if not d["logical_source_id"]])):
+                    row = general[0]
+                    mode = "documents"
+                elif ambiguity:
                     output = dict(status=SOURCE_ERROR, **ambiguity)
                 elif row is None:
                     output = dict(status=CLARIFY_ERROR if run_id else SOURCE_ERROR)
-                elif not row.get("ready") or not row.get("engine_id"):
+                if row is not None and not output:
+                    if row.get("is_document"):
+                        mode = mode or "documents"
+                    elif mode is None and self._document_bindings(sql_source=row.get("source_id")):
+                        mode = "mixed"
+                    if mode == "documents":
+                        row = dict(row)
+                        # A document-only run can search every visible
+                        # scope-wide collection.  The selected document is
+                        # only a routing anchor, never an access narrowing.
+                        row["document_bindings"] = self._authorized_bindings(document_bindings, sql_source="__documents__")
+                    elif mode == "mixed":
+                        row = dict(row)
+                        row["document_bindings"] = self._authorized_bindings(
+                            document_bindings,
+                            sql_source=row.get("logical_source_id") or row.get("source_id") or row.get("engine_id"))
+                    if row.get("is_document"):
+                        row["ready"] = True
+                if row is not None and not output and (row.get("is_document") or row.get("ready")):
+                    if row.get("is_document"):
+                        sid = None
+                    elif not row.get("engine_id"):
+                        output = dict(status=SOURCE_ERROR)
+                    else:
+                        sid = row["engine_id"]
+                    if output:
+                        pass
+                    elif sid is not None:
+                        self.pins[sid] = self.pins.get(sid, 0) + 1
+                elif row is not None and not output:
                     output = dict(data=row["name"], status=self.line(row))
-                else:
-                    # The resolver returned a detached snapshot under the swap lock.
-                    sid = row["engine_id"]
-                    self.pins[sid] = self.pins.get(sid, 0) + 1
-        if sid:
+        if sid or (row and row.get("is_document")):
             relay = self.relay
             try:
                 if relay is not None:
                     proc = relay.query_activity(1)
-                    if proc is None or proc.poll() is not None:
+                    if mode in ("documents", "mixed") or proc is None or proc.poll() is not None:
                         self.http.get(relay.embed_endpoint() + "/models",
                                       headers={"Authorization": "Bearer " + relay.embed_token},
                                       timeout=15).raise_for_status()
-                output = self.run_question(question, row, run_id, export_dir or folder, call)
+                output = self.run_question(question, row, run_id, export_dir or folder, call,
+                                           mode=mode, document_bindings=document_bindings,
+                                           run_rules=run_rules, session_key=session_key)
             except InterruptedError:
                 output = dict(status="cancelled")
             except Exception as exc:
@@ -246,10 +419,22 @@ class QueryMixin:
                 if relay is not None:
                     relay.query_activity(-1)
                 with self.mutex:
-                    self.pins[sid] -= 1
-                    if not self.pins[sid]:
-                        del self.pins[sid]
+                    if sid in self.pins:
+                        self.pins[sid] -= 1
+                        if not self.pins[sid]:
+                            del self.pins[sid]
+        elif row is not None and not output:
+            try:
+                output = self.run_question(question, row, run_id, export_dir or folder, call,
+                                           mode=mode, document_bindings=document_bindings,
+                                           run_rules=run_rules, session_key=session_key)
+            except InterruptedError:
+                output = dict(status="cancelled")
+            except Exception:
+                output = dict(status=ASK_ERROR)
         output["duration_ms"] = int((time.perf_counter() - started) * 1000)
+        if mode is not None:
+            output.setdefault("mode", mode)
         output.setdefault("row_count", None)
         if row:
             for key in ("source_id", "scope", "scope_id"):
@@ -257,12 +442,22 @@ class QueryMixin:
         self._record_history(question, row, output, call=call)
         return output
 
-    def run_question(self, question, row, run_id, export_dir=None, call=None):
+    def run_question(self, question, row, run_id, export_dir=None, call=None, *, mode=None,
+                     document_bindings=None, run_rules=None, session_key=None):
         from rubik import CLARIFY_ERROR, export_filename, checked_path
         started = time.perf_counter()
         if call:
             call.update(self)
         sid = row.get("engine_id") or row.get("source_id") or row.get("source")
+        mode = mode or ("documents" if row.get("is_document") else "tables")
+        bindings = document_bindings or row.get("document_bindings") or []
+        bindings = self._authorized_bindings(
+            bindings, sql_source="__documents__" if mode == "documents" else
+            (row.get("logical_source_id") or row.get("source_id") or sid))
+        if mode == "documents" and not bindings:
+            bindings = self._document_bindings(sql_source="__documents__")
+        if run_rules is None:
+            run_rules = self._resolved_rules(row)
         active_model = self.active_chat_model_id()
         chat_model_id = active_model
         if not chat_model_id and not self.strict_source_chat_model:
@@ -272,24 +467,40 @@ class QueryMixin:
             raise RuntimeError("source chat model is not rebound")
         session = self._active_session()
         session_project = (session or {}).get("project_id") if isinstance(session, dict) else None
+        if not session_project and self._session_id():
+            session_project = self.owner_project("session", self._session_id())
         if export_dir is None and isinstance(session, dict):
             export_dir = session.get("export_dir")
         project_id = session_project or self.state.get("project")
         cross_scope = row.get("scope", "session") != "session"
-        body = (dict(resume_run_id=run_id, answer={"text": question},
-                     chat_model_id=chat_model_id) if run_id else
-                dict(question=question, source_ids=[sid], project_id=project_id,
-                     chat_model_id=chat_model_id,
-                     allow_cross_project_sources=bool(cross_scope)))
+        owner_secret = str(self.state.get("secret", "")).encode("utf8")
+        owner_key = hmac.new(owner_secret, b"umeko-desktop-owner-v1", hashlib.sha256).hexdigest()[:16]
+        if run_id:
+            body = dict(resume_run_id=run_id, answer={"text": question}, chat_model_id=chat_model_id,
+                        session_key=session_key or self._session_id(), document_bindings=bindings,
+                        run_rules=run_rules or [])
+        else:
+            body = dict(question=question, source_ids=[] if mode == "documents" else [sid],
+                        project_id=project_id, chat_model_id=chat_model_id,
+                        allow_cross_project_sources=bool(cross_scope), mode=mode,
+                        document_bindings=bindings, run_rules=run_rules or [],
+                        session_key=session_key or self._session_id(), owner_key=owner_key,
+                        rule_proposals=True)
         try:
             rid = self.api("/runs", body)["run_id"]
         except Exception as exc:
             response = getattr(exc, "response", None)
-            if run_id and response is not None and response.status_code in (400, 404, 409, 410):
-                return dict(status=CLARIFY_ERROR)
+            if run_id and response is not None and response.status_code in (400, 404, 409, 410, 422):
+                return dict(status=CLARIFY_ERROR, error_code="snapshot_changed")
             raise
         descriptor = {"source": row.get("source") or sid, "engine_id": sid,
-                      "scope": row.get("scope", "session"), "scope_id": row.get("scope_id")}
+                      "scope": row.get("scope", "session"), "scope_id": row.get("scope_id"),
+                      "source_id": row.get("source_id"), "session_id": self._session_id(),
+                      "source_ids": [row.get("source_id")] if sid else [], "engine_ids": [sid] if sid else [],
+                      "mode": mode, "session_key": session_key or self._session_id(),
+                      "document_bindings": bindings,
+                      "rule_revisions": [{"id": r.get("id"), "revision": r.get("revision")}
+                                         for r in (run_rules or []) if isinstance(r, dict)]}
         with self.mutex:
             self.state.setdefault("runs", {})[rid] = descriptor
             self.pending[rid] = time.monotonic() + 600
@@ -309,7 +520,9 @@ class QueryMixin:
         duration = int((time.perf_counter() - started) * 1000)
         output = dict(data=row.get("name"), source=row.get("source") or sid, run_id=rid,
                       source_id=row.get("source_id") or sid, scope=row.get("scope", "session"),
-                      scope_id=row.get("scope_id"), duration_ms=duration)
+                      scope_id=row.get("scope_id"), duration_ms=duration,
+                      mode=mode, answer=None, sql=None, csv=None,
+                      used_sources=[], citations=[], applied_rules=[])
         if run.get("status") == "cancelled":
             output["status"] = "cancelled"
             return output
@@ -321,8 +534,11 @@ class QueryMixin:
         frames = result.get("frames") or run.get("frames") or []
         main = next((f for f in frames if f.get("frame_id") == result.get("main_frame_id")),
                     frames[-1] if frames else None)
-        output.update(answer=result.get("answer_markdown"), sql=None, csv=None)
-        if main:
+        output.update(answer=result.get("answer_markdown"), sql=None, csv=None,
+                      mode=mode, used_sources=result.get("used_sources", []),
+                      citations=result.get("citations", []), applied_rules=result.get("applied_rules", []),
+                      rule_proposal=result.get("rule_proposal"), description_proposal=result.get("description_proposal"))
+        if main and mode != "documents":
             output["sql"] = main.get("sql")
             if call:
                 call.update(self)
@@ -414,6 +630,10 @@ class QueryMixin:
             "csv_path": output.get("csv") if isinstance(output, dict) else None,
             "answer_preview": str(answer or "")[:300], "error": err,
         }
+        if isinstance(output, dict):
+            for key in ("mode", "used_sources", "citations", "applied_rules", "rule_proposal", "description_proposal"):
+                if key in output:
+                    record[key] = output[key]
         root = Path(self.root) / "history"
         path = root / (str(sid) + ".jsonl")
         try:

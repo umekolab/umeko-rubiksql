@@ -81,6 +81,10 @@ class ToolResultPages:
         self._temporary = None
         self._input_lock = threading.Lock()
         self._sql_write_locks: dict[str, Any] = {}
+        # Host-selected run identity.  It is populated by RunService after the
+        # run row is admitted and remains immutable for all paged results.
+        self.run_snapshot: dict[str, Any] | None = None
+        self.check_document_snapshot = None
 
     def _sql_write_lock(self, result_id: str):
         """Serialize only short writes to one saved result, never source pulls."""
@@ -397,10 +401,13 @@ class ToolResultPages:
         return adopted
 
     def _scope(self) -> dict:
-        return {"owner": self.owner, "run_id": self.run_id, "sources": [
+        scope = {"owner": self.owner, "run_id": self.run_id, "sources": [
             {"id": source.id, "version": getattr(getattr(source, "meta", None), "version", None),
              "tables": sorted(source.allowed_tables)}
             for source in sorted(self.scope.sources, key=lambda source: source.id)]}
+        if isinstance(self.run_snapshot, dict) and self.run_snapshot:
+            scope["run_snapshot"] = self.run_snapshot
+        return scope
 
     def _load(self, result_id: str) -> dict:
         """Load a current result or an explicitly authorized prior-run result."""
@@ -412,6 +419,8 @@ class ToolResultPages:
                 snapshot = json.loads((self.directory / f"{result_id}.json").read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 snapshot = None
+        if self.check_document_snapshot:
+            self.check_document_snapshot()
         actual = snapshot.get("scope") if snapshot else None
         if isinstance(actual, dict) and not self.run_id and "run_id" not in actual:
             actual = {**actual, "run_id": ""}

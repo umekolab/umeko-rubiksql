@@ -71,7 +71,9 @@ class MetadataRedetection:
                 db.execute(f'''INSERT OR IGNORE INTO metadata_detection_jobs(document_id,version)
                     SELECT d.id,? FROM documents d JOIN collections c ON c.id=d.collection_id
                     WHERE json_extract(c.metadata,'$.kind')='files'
+                    AND COALESCE(json_extract(c.metadata,'$.use_model_metadata'),1) != 0
                     AND json_extract(d.metadata,'$._indexing') IS NULL
+                    AND COALESCE(json_extract(d.metadata,'$.metadata_method'),'') != 'local_only'
                     AND NOT COALESCE(({current_sql()}),0)''',
                     (METADATA_FORMAT_VERSION, *current_parameters()))
                 db.execute(f'''DELETE FROM metadata_detection_jobs WHERE document_id IN
@@ -81,8 +83,11 @@ class MetadataRedetection:
                 "SELECT collection_id FROM jobs WHERE status IN ('queued','running')")}
             for row in db.execute(f'''SELECT d.* FROM metadata_detection_jobs j
                 JOIN documents d ON d.id=j.document_id
-                WHERE j.status='pending' AND j.next_attempt<=?
+                JOIN collections c ON c.id=d.collection_id
+                WHERE COALESCE(json_extract(c.metadata,'$.use_model_metadata'),1) != 0
+                AND j.status='pending' AND j.next_attempt<=?
                 AND json_extract(d.metadata,'$._indexing') IS NULL
+                AND COALESCE(json_extract(d.metadata,'$.metadata_method'),'') != 'local_only'
                 AND NOT COALESCE(({current_sql()}),0)
                 ORDER BY j.next_attempt,d.rowid''', (time.time(), *current_parameters())):
                 if row['collection_id'] in importing:
@@ -111,6 +116,8 @@ class MetadataRedetection:
     def owners(self, document):
         svc = self.service
         dictionary = svc.dictionary(document['source_id'])
+        if dictionary is None:
+            return []
         owners = infer_owner([{'text': c['text'], 'page': c['page_number']} for c in document['chunks']], dictionary)
         canonical = svc._canonicalizer(document['source_id'])
         for owner in owners:
@@ -124,8 +131,11 @@ class MetadataRedetection:
         with svc.lock, svc.store.db:
             db = svc.store.db
             if error is not None:
-                attempts = db.execute('SELECT attempts FROM metadata_detection_jobs WHERE document_id=?',
-                                      (document['id'],)).fetchone()[0]
+                claimed = db.execute('SELECT attempts FROM metadata_detection_jobs WHERE document_id=?',
+                                     (document['id'],)).fetchone()
+                if claimed is None:
+                    return
+                attempts = claimed[0]
                 delay = min(MAX_RETRY_DELAY_S, RETRY_DELAY_S * 2 ** min(max(0, attempts - 1), 16))
                 db.execute('''UPDATE metadata_detection_jobs SET
                     status='pending',

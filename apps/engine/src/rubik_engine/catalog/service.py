@@ -93,6 +93,7 @@ class CatalogService:
         self.workspaces = workspaces
         self.uploads = uploads
         self.models = models
+        self.documents = None
         #: 连接状态（0918-003 §3.2）：内存里的最新值 + 上次成功落库的时刻；正在体检的源
         self._link: dict[str, dict[str, Any]] = {}
         self._link_written_ok: dict[str, float] = {}
@@ -104,6 +105,10 @@ class CatalogService:
         self.knowledge_state = KnowledgeState(settings.knowledge_dir)
         self._migrate_connections()
         self._sync_kerberos()
+
+    def attach_documents(self, documents) -> None:
+        """Attach the document index for source purge lifecycle hooks."""
+        self.documents = documents
 
     # ---------- 存储迁移 ----------
     def _migrate_connections(self) -> None:
@@ -384,6 +389,10 @@ class CatalogService:
         project = self.db.one("SELECT id FROM projects WHERE id=?", (project_id,))
         source_ids = {r["id"] for r in self.db.query("SELECT id FROM sources WHERE project_id=?", (project_id,))}
         source_ids.update(str(s) for s in (extra_source_ids or []) if s)
+        documents = getattr(self, "documents", None)
+        if documents is not None:
+            for sid in source_ids:
+                documents.purge_source(sid)
         run_ids = {r["id"] for r in self.db.query("SELECT id FROM runs WHERE project_id=?", (project_id,))}
         if source_ids:
             for row in self.db.query("SELECT id,scope_json FROM runs"):
@@ -912,6 +921,9 @@ class CatalogService:
             reason = "有暂停中的构建：请先继续或取消，再删除" if src["last_job"]["status"] == "paused" else "正在构建，请等待完成或取消"
             raise Conflict(reason, code="source_building")
         own_uploads = self._source_upload_ids(self._row(source_id))
+        documents = getattr(self, "documents", None)
+        if purge and documents is not None:
+            documents.purge_source(source_id)
         shared_uploads: set[str] = set()
         for row in self.db.query("SELECT * FROM sources WHERE id != ?", (source_id,)):
             shared_uploads.update(self._source_upload_ids(row))

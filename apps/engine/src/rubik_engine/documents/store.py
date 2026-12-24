@@ -6,8 +6,10 @@ ranking hints; only explicit row links select documents by a database row.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+import threading
 import time
 import unicodedata
 import uuid
@@ -123,7 +125,24 @@ class DocumentStore:
         self.db = sqlite3.connect(str(self.root / "documents.sqlite3"), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
+        # Store-owned locks are deliberately independent from the service lock.
+        # Imports, replacement and deletion all use the same keyed lock so a
+        # caller cannot accidentally interleave a collection mutation.
+        self._mutation_locks: dict[tuple[str, str], threading.RLock] = {}
+        self._mutation_locks_guard = threading.Lock()
+        # DocumentService attaches its RLock here after construction.  Direct
+        # store users can leave it unset.  Mutation code always acquires the
+        # keyed lock first and this shared lock second.
+        self.service_lock = None
         self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS document_containers (
+                id TEXT PRIMARY KEY,
+                generation INTEGER NOT NULL DEFAULT 1,
+                revision INTEGER NOT NULL DEFAULT 1,
+                state TEXT NOT NULL DEFAULT 'active',
+                created_at REAL NOT NULL DEFAULT (strftime('%s','now')),
+                updated_at REAL NOT NULL DEFAULT (strftime('%s','now'))
+            );
             CREATE TABLE IF NOT EXISTS collections (
                 id TEXT PRIMARY KEY, source_id TEXT NOT NULL, name TEXT NOT NULL,
                 metadata TEXT NOT NULL DEFAULT '{}');
@@ -156,6 +175,23 @@ class DocumentStore:
             self.db.execute("ALTER TABLE chunks ADD COLUMN table_context TEXT")
         if "imported_at" not in columns:
             self.db.execute("ALTER TABLE documents ADD COLUMN imported_at REAL")
+        collection_columns = {row[1] for row in self.db.execute("PRAGMA table_info(collections)")}
+        for field, kind, default in (("container_id", "TEXT", "NULL"),
+                                     ("logical_source_id", "TEXT", "NULL"),
+                                     ("revision", "INTEGER", "1"),
+                                     ("state", "TEXT", "'active'")):
+            if field not in collection_columns:
+                self.db.execute(f"ALTER TABLE collections ADD COLUMN {field} {kind} DEFAULT {default}")
+        document_columns = {row[1] for row in self.db.execute("PRAGMA table_info(documents)")}
+        for field, kind, default in (("revision", "INTEGER", "1"), ("state", "TEXT", "'ready'")):
+            if field not in document_columns:
+                self.db.execute(f"ALTER TABLE documents ADD COLUMN {field} {kind} DEFAULT {default}")
+        container_columns = {row[1] for row in self.db.execute("PRAGMA table_info(document_containers)")}
+        for field, kind, default in (("revision", "INTEGER", "1"),
+                                     ("created_at", "REAL", "(strftime('%s','now'))"),
+                                     ("updated_at", "REAL", "(strftime('%s','now'))")):
+            if field not in container_columns:
+                self.db.execute(f"ALTER TABLE document_containers ADD COLUMN {field} {kind} NOT NULL DEFAULT {default}")
         chunk_columns = {row[1] for row in self.db.execute("PRAGMA table_info(chunks)")}
         for field, kind in (("page_start", "INTEGER"), ("page_end", "INTEGER"), ("page_range_reason", "TEXT")):
             if field not in chunk_columns:
@@ -168,6 +204,103 @@ class DocumentStore:
             status TEXT NOT NULL DEFAULT 'pending', next_attempt REAL NOT NULL DEFAULT 0,
             error TEXT)''')
         self.db.commit()
+
+    _CONTAINER_RE = re.compile(r"^dc_[0-9a-f]{12,32}$")
+
+    @classmethod
+    def validate_container_id(cls, container_id: str) -> str:
+        if not isinstance(container_id, str) or not cls._CONTAINER_RE.fullmatch(container_id):
+            raise ValueError("invalid document container id")
+        return container_id
+
+    def _mutation_lock(self, container_id: str, collection_id: str) -> threading.RLock:
+        key = (str(container_id), str(collection_id))
+        with self._mutation_locks_guard:
+            return self._mutation_locks.setdefault(key, threading.RLock())
+
+    def attach_lock(self, lock) -> None:
+        """Attach the service-wide lock used by query and mutation callers."""
+        self.service_lock = lock
+
+    def ensure_container(self, container_id: str, *, generation: int = 1,
+                         state: str = "active") -> dict:
+        """Create or return a durable scope container.
+
+        The database row is the source of truth for generation and deletion
+        state.  Existing rows are never reset by a retrying ensure call.
+        """
+        self.validate_container_id(container_id)
+        if state not in {"active", "deleting"}:
+            raise ValueError("invalid container state")
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO document_containers(id,generation,revision,state) VALUES(?,?,?,?)",
+                (container_id, int(generation), 1, state))
+        return self.get_container(container_id)
+
+    def get_container(self, container_id: str) -> dict:
+        self.validate_container_id(container_id)
+        row = self.db.execute("SELECT * FROM document_containers WHERE id=?", (container_id,)).fetchone()
+        if row is None:
+            raise KeyError(container_id)
+        return dict(row)
+
+    def container_snapshot(self, container_id: str) -> tuple[int, int, str]:
+        row = self.get_container(container_id)
+        return int(row["generation"]), int(row["revision"]), str(row["state"])
+
+    def bump_container_revision(self, container_id: str, *, generation: bool = False,
+                                state: str | None = None) -> dict:
+        self.validate_container_id(container_id)
+        changes = ["revision=revision+1", "updated_at=strftime('%s','now')"]
+        params: list[Any] = []
+        if generation:
+            changes.append("generation=generation+1")
+        if state is not None:
+            if state not in {"active", "deleting"}:
+                raise ValueError("invalid container state")
+            changes.append("state=?")
+            params.append(state)
+        params.append(container_id)
+        with self.db:
+            result = self.db.execute(f"UPDATE document_containers SET {','.join(changes)} WHERE id=?", params)
+            if result.rowcount != 1:
+                raise KeyError(container_id)
+        return self.get_container(container_id)
+
+    def mark_container_deleting(self, container_id: str) -> dict:
+        """Make a container unavailable before destructive cleanup starts."""
+        return self.bump_container_revision(container_id, generation=True, state="deleting")
+
+    def create_container_collection(self, container_id: str, *, logical_source_id: str | None = None,
+                                    name: str | None = None, collection_id: str | None = None,
+                                    use_model_metadata: bool = False) -> dict:
+        self.ensure_container(container_id)
+        collection_id = collection_id or uuid.uuid4().hex
+        name = name or (logical_source_id or "general")
+        metadata = {"kind": "files", "container_id": container_id,
+                    "logical_source_id": logical_source_id,
+                    "use_model_metadata": bool(use_model_metadata)}
+        with self.db:
+            self.db.execute("INSERT INTO collections(id,source_id,name,metadata,container_id,logical_source_id,revision,state) VALUES(?,?,?,?,?,?,?,?)",
+                            (collection_id, container_id, name, _key(metadata), container_id,
+                             logical_source_id, 1, "active"))
+        return self.get_collection(container_id, collection_id)
+
+    def list_container_collections(self, container_id: str, *, active_only: bool = True) -> list[dict]:
+        self.validate_container_id(container_id)
+        sql = "SELECT * FROM collections WHERE container_id=?"
+        params: list[Any] = [container_id]
+        if active_only:
+            sql += " AND COALESCE(state,'active')='active'"
+        return [self.get_collection(container_id, row["id"]) for row in self.db.execute(sql, params)]
+
+    def _check_container_active(self, container_id: str, expected_generation: int | None) -> None:
+        if not self._CONTAINER_RE.fullmatch(str(container_id)):
+            return
+        row = self.db.execute("SELECT generation,state FROM document_containers WHERE id=?", (container_id,)).fetchone()
+        if row is None or row["state"] != "active" or (expected_generation is not None and int(row["generation"]) != int(expected_generation)):
+            raise RuntimeError("document container changed or is deleting")
 
     def close(self):
         self.db.close()
@@ -184,7 +317,9 @@ class DocumentStore:
                           metadata: Mapping | None = None, kind: str = "files") -> dict:
         collection_id = collection_id or uuid.uuid4().hex
         metadata = {"kind": kind, **dict(metadata or {})}
-        self.db.execute("INSERT INTO collections VALUES(?,?,?,?)", (collection_id, source_id, name, _key(metadata)))
+        self.db.execute("INSERT INTO collections(id,source_id,name,metadata,container_id,logical_source_id,revision,state) VALUES(?,?,?,?,?,?,?,?)",
+                        (collection_id, source_id, name, _key(metadata),
+                         metadata.get("container_id"), metadata.get("logical_source_id"), 1, "active"))
         self.db.commit()
         return self.get_collection(source_id, collection_id)
 
@@ -223,7 +358,7 @@ class DocumentStore:
     def list_collections(self, source_id: str, access: DocumentAccess) -> list[dict]:
         scope = self._scope(access, "collections", source_id)
         result = []
-        for row in self.db.execute("SELECT * FROM collections WHERE source_id=? ORDER BY name,id", (source_id,)):
+        for row in self.db.execute("SELECT * FROM collections WHERE source_id=? AND COALESCE(state,'active')='active' ORDER BY name,id", (source_id,)):
             item = self.get_collection(source_id, row["id"], access=access)
             table = item["metadata"].get("table")
             if item["metadata"].get("kind") == "column":
@@ -239,15 +374,144 @@ class DocumentStore:
             self._vector_collection().delete(ids=ids)
 
     def delete_collection(self, source_id: str, collection_id: str):
-        ids = [r[0] for r in self.db.execute("SELECT c.id FROM chunks c JOIN documents d ON d.id=c.document_id WHERE d.source_id=? AND d.collection_id=?", (source_id, collection_id))]
-        self._delete_vectors(ids)
-        self.db.execute("DELETE FROM collections WHERE source_id=? AND id=?", (source_id, collection_id))
-        self.db.commit()
+        mutation = self._mutation_lock(source_id, collection_id)
+        with mutation:
+            with self.service_lock or nullcontext():
+                ids = [r[0] for r in self.db.execute("SELECT c.id FROM chunks c JOIN documents d ON d.id=c.document_id WHERE d.source_id=? AND d.collection_id=?", (source_id, collection_id))]
+                self._delete_vectors(ids)
+                with self.db:
+                    self.db.execute("DELETE FROM collections WHERE source_id=? AND id=?", (source_id, collection_id))
+                if self._CONTAINER_RE.fullmatch(str(source_id)):
+                    self.bump_container_revision(source_id)
+
+    def delete_document(self, container_id: str, collection_id: str, document_id: str,
+                        *, expected_generation: int | None = None, batch_size: int = 10) -> None:
+        """Atomically remove one document after ownership verification."""
+        self.validate_container_id(container_id)
+        mutation = self._mutation_lock(container_id, collection_id)
+        with mutation:
+            with self.service_lock or nullcontext():
+                self._check_container_active(container_id, expected_generation)
+                row = self.db.execute(
+                    "SELECT id FROM documents WHERE id=? AND source_id=? AND collection_id=?",
+                    (document_id, container_id, collection_id)).fetchone()
+                if row is None:
+                    raise KeyError(document_id)
+                with self.db:
+                    self.db.execute("UPDATE documents SET state='deleting',metadata=json_set(metadata,'$._indexing',1) WHERE id=?", (document_id,))
+                self._delete_document_batches(document_id, max(1, int(batch_size)))
+                with self.db:
+                    self.db.execute("UPDATE collections SET revision=COALESCE(revision,1)+1 WHERE id=? AND container_id=?",
+                                    (collection_id, container_id))
+                self.bump_container_revision(container_id)
+
+    def list_container_documents(self, container_id: str, *, collection_id: str | None = None,
+                                 active_only: bool = True) -> list[dict]:
+        self.validate_container_id(container_id)
+        sql = "SELECT d.*,c.logical_source_id AS collection_logical_source_id,c.revision AS collection_revision FROM documents d JOIN collections c ON c.id=d.collection_id WHERE d.source_id=?"
+        params: list[Any] = [container_id]
+        if collection_id is not None:
+            sql += " AND d.collection_id=?"
+            params.append(collection_id)
+        if active_only:
+            sql += " AND COALESCE(d.state,'ready')='ready' AND json_extract(d.metadata,'$._indexing') IS NULL AND COALESCE(c.state,'active')='active'"
+        sql += " ORDER BY d.imported_at,d.id"
+        output = []
+        for row in self.db.execute(sql, params):
+            item = dict(row)
+            metadata = json.loads(item.get("metadata") or "{}")
+            item["display_name"] = metadata.get("display_name") or Path(item["path"]).name
+            item["logical_source_id"] = metadata.get("logical_source_id", item.get("collection_logical_source_id"))
+            item["format"] = Path(item["path"]).suffix.lower().lstrip(".")
+            item["document_id"] = item["id"]
+            item["revision"] = int(item.get("revision") or 1)
+            item["warnings"] = metadata.get("parse_warnings", [])
+            item["chunk_count"] = self.db.execute("SELECT COUNT(*) FROM chunks WHERE document_id=?", (item["id"],)).fetchone()[0]
+            ranges = self.db.execute("SELECT page_start,page_end FROM chunks WHERE document_id=?", (item["id"],)).fetchall()
+            pages = {p for start, end in ranges if start and end for p in range(start, end + 1)}
+            item["page_count"] = len(pages) if pages else None
+            item.pop("metadata", None)
+            output.append(item)
+        return output
+
+    def delete_container(self, container_id: str, *, batch_size: int = 10) -> None:
+        """Mark then purge a scope container and its persisted vectors."""
+        self.validate_container_id(container_id)
+        # Admission is invalidated under the service lock, then that lock is
+        # released before waiting on per-collection locks.  New imports now
+        # fail their generation/state check instead of joining the purge.
+        with self.service_lock or nullcontext():
+            self.mark_container_deleting(container_id)
+            collections = [row["id"] for row in self.db.execute(
+                "SELECT id FROM collections WHERE container_id=? OR source_id=? ORDER BY id", (container_id, container_id))]
+        locks = [self._mutation_lock(container_id, cid) for cid in collections]
+        # Locks are acquired in collection-id order to avoid deadlocks with a
+        # concurrent single-document operation.
+        for lock in locks:
+            lock.acquire()
+        try:
+            with self.service_lock or nullcontext():
+                docs = [row[0] for row in self.db.execute("SELECT id FROM documents WHERE source_id=?", (container_id,))]
+                for document_id in docs:
+                    self._delete_document_batches(document_id, max(1, int(batch_size)))
+                self._delete_vectors_for_source(container_id)
+                with self.db:
+                    self.db.execute("DELETE FROM collections WHERE container_id=? OR source_id=?", (container_id, container_id))
+                    self.db.execute("DELETE FROM document_containers WHERE id=?", (container_id,))
+                dictionary = self.root / f"dictionary-{container_id}.json"
+                try:
+                    dictionary.unlink()
+                except FileNotFoundError:
+                    pass
+        finally:
+            for lock in reversed(locks):
+                lock.release()
+
+    def _delete_vectors_for_source(self, source_id: str) -> None:
+        if self._vectors is None and not (self.root / "chroma").exists():
+            return
+        rows = self._vector_collection().get(where={"source_id": source_id}, include=[])
+        ids = rows.get("ids", []) if rows else []
+        if ids:
+            self._vectors.delete(ids=ids)
 
     def sync_documents(self, source_id: str, collection_id: str, documents: Iterable,
                        embed_many: Callable | None = None, *, replace_missing: bool = True,
                        batch_size: int = 10, lock=None, legacy_embedding_profile=None, reuse_stats=None,
-                       on_document_error: Callable | None = None, preserve_document_ids=None) -> dict:
+                       on_document_error: Callable | None = None, preserve_document_ids=None,
+                       expected_generation: int | None = None) -> dict:
+        """Serialize one complete collection mutation.
+
+        The per-collection lock spans consumption of the input iterator as
+        well as staging, publication and missing-document deletion.  This is
+        important for append calls because the old implementation only held a
+        caller lock around individual SQL batches.
+        """
+        mutation = self._mutation_lock(source_id, collection_id)
+        with mutation:
+            self._check_container_active(source_id, expected_generation)
+            result = self._sync_documents_unlocked(
+                source_id, collection_id, documents, embed_many,
+                replace_missing=replace_missing, batch_size=batch_size,
+                lock=lock or self.service_lock,
+                legacy_embedding_profile=legacy_embedding_profile, reuse_stats=reuse_stats,
+                on_document_error=on_document_error, preserve_document_ids=preserve_document_ids,
+                expected_generation=expected_generation)
+            return result
+
+    def _advance_revision(self, source_id, collection_id):
+        # Part of the same transaction as the published document and chunks.
+        if self._CONTAINER_RE.fullmatch(source_id):
+            self.db.execute("UPDATE collections SET revision=revision+1 WHERE id=? AND source_id=?",
+                            (collection_id, source_id))
+            self.db.execute("UPDATE document_containers SET revision=revision+1,updated_at=? WHERE id=?",
+                            (time.time(), source_id))
+
+    def _sync_documents_unlocked(self, source_id: str, collection_id: str, documents: Iterable,
+                       embed_many: Callable | None = None, *, replace_missing: bool = True,
+                       batch_size: int = 10, lock=None, legacy_embedding_profile=None, reuse_stats=None,
+                       on_document_error: Callable | None = None, preserve_document_ids=None,
+                       expected_generation: int | None = None) -> dict:
         """Consume documents once; publish each complete document after bounded writes.
 
         A failed document leaves its old version visible. With an explicit
@@ -280,7 +544,8 @@ class DocumentStore:
             seen.add(doc_id)
             try:
                 was_changed = self._sync_document(source_id, collection_id, doc_id, doc, old.get(doc_id),
-                    embed_many, batch_size, guard, legacy_embedding_profile, reuse_stats)
+                    embed_many, batch_size, guard, legacy_embedding_profile, reuse_stats,
+                    expected_generation=expected_generation)
             except Exception as exc:
                 if on_document_error is None:
                     raise
@@ -298,10 +563,10 @@ class DocumentStore:
                 self._delete_document_batches(doc_id, batch_size)
         return {'changed': changed, 'unchanged': unchanged, 'deleted': len(removed), 'document_ids': list(seen)}
 
-    def _insert_document(self, doc_id, source_id, collection_id, path, digest, mtime, owners, links, title, metadata, imported_at=None):
-        self.db.execute("INSERT INTO documents(id,source_id,collection_id,path,content_hash,mtime,owners,row_links,title,metadata,imported_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    def _insert_document(self, doc_id, source_id, collection_id, path, digest, mtime, owners, links, title, metadata, imported_at=None, revision=1, state='ready'):
+        self.db.execute("INSERT INTO documents(id,source_id,collection_id,path,content_hash,mtime,owners,row_links,title,metadata,imported_at,revision,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (doc_id, source_id, collection_id, path, digest, mtime, _key(owners), _key(links), title, _key(metadata),
-                         time.time() if imported_at is None else imported_at))
+                         time.time() if imported_at is None else imported_at, int(revision or 1), state))
 
     def _delete_document_batches(self, doc_id, batch_size):
         """Caller holds its store lock; never retain all chunk/vector IDs."""
@@ -316,7 +581,15 @@ class DocumentStore:
             self.db.execute('DELETE FROM documents WHERE id=?', (doc_id,))
 
     def _sync_document(self, source_id, collection_id, doc_id, doc, previous, embed_many, batch_size, guard,
-                       legacy_embedding_profile=None, reuse_stats=None):
+                       legacy_embedding_profile=None, reuse_stats=None, *, expected_generation=None):
+        move_from = doc.get("move_from")
+        if move_from:
+            with guard:
+                prior = self.db.execute("SELECT * FROM documents WHERE id=? AND source_id=? AND collection_id=?",
+                                        (doc_id, source_id, move_from)).fetchone()
+                if not prior:
+                    raise KeyError(doc_id)
+                previous = dict(prior)
         previous = previous or {}
         path, digest = str(doc['path']), str(doc['content_hash'])
         owners, links = doc.get('owners', []), doc.get('row_links', [])
@@ -330,12 +603,14 @@ class DocumentStore:
         reuse_previous = bool(previous and same_embedding_profile(old_profile, metadata.get('embedding_profile')))
         with guard:
             existing = self.db.execute('SELECT source_id,collection_id FROM documents WHERE id=?', (doc_id,)).fetchone()
-            if existing and tuple(existing) != (source_id, collection_id):
+            if existing and tuple(existing) != (source_id, move_from or collection_id):
                 raise ValueError('Document id belongs to another source or collection')
-            if previous and previous['content_hash'] == digest and same_index_metadata(previous_metadata, metadata):
+            self._check_container_active(source_id, expected_generation)
+            if previous and not move_from and previous['content_hash'] == digest and same_index_metadata(previous_metadata, metadata):
                 with self.db:
-                    self.db.execute('UPDATE documents SET path=?,mtime=?,owners=?,row_links=?,title=?,metadata=?,imported_at=? WHERE id=?',
+                    self.db.execute('UPDATE documents SET path=?,mtime=?,owners=?,row_links=?,title=?,metadata=?,imported_at=?,revision=COALESCE(revision,1)+1 WHERE id=?',
                         (path, doc.get('mtime'), _key(owners), _key(links), title, _key(metadata), time.time(), doc_id))
+                    self._advance_revision(source_id, collection_id)
                     if previous['path'] != path:
                         self.db.execute('UPDATE chunks SET path=? WHERE document_id=?', (path, doc_id))
                 return 0
@@ -344,10 +619,12 @@ class DocumentStore:
             stage_id = uuid.uuid4().hex
             with self.db:
                 self._insert_document(stage_id, source_id, collection_id, path, digest, doc.get('mtime'), owners, links, title,
-                                      {**metadata, '_indexing': True})
+                                      {**metadata, '_indexing': True}, state='indexing')
         supplied = iter(doc['vectors']) if doc.get('vectors') is not None else None
         chunks = iter(doc.get('chunks', ()))
         has_vectors = False
+        published = False
+        staged_vector_ids: set[str] = set()
         try:
             while True:
                 batch = [_mapping(value) for value in islice(chunks, batch_size)]
@@ -399,6 +676,7 @@ class DocumentStore:
                     raise ValueError('One vector is required per chunk')
                 ids = [uuid.uuid4().hex for _ in batch]
                 with guard:
+                    self._check_container_active(source_id, expected_generation)
                     with self.db:
                         for identity, chunk in zip(ids, batch):
                             location = chunk_page_range(chunk)
@@ -418,6 +696,8 @@ class DocumentStore:
                                  _key(chunk['table_context']) if chunk.get('table_context') is not None else None,
                                  location['page_start'], location['page_end'], location['page_range_reason']))
                     if vectors is not None:
+                        self._check_container_active(source_id, expected_generation)
+                        staged_vector_ids.update(ids)
                         self._vector_collection().upsert(ids=ids, documents=texts, embeddings=vectors,
                             metadatas=[{'document_id': stage_id, 'source_id': source_id, 'collection_id': '__staging__:' + stage_id} for _ in ids])
                         has_vectors = True
@@ -425,6 +705,7 @@ class DocumentStore:
             if supplied is not None and next(supplied, None) is not None:
                 raise ValueError('One vector is required per chunk')
             with guard:
+                self._check_container_active(source_id, expected_generation)
                 # Queries use this same lock. Publish vector metadata and SQL
                 # identities together before releasing it; old vectors stay
                 # intact until all new batches and metadata updates succeed.
@@ -434,21 +715,32 @@ class DocumentStore:
                         self._vector_collection().update(ids=[row[0] for row in rows],
                             metadatas=[{'document_id': doc_id, 'source_id': source_id, 'collection_id': collection_id} for _ in rows])
                 old_stage = uuid.uuid4().hex if previous else None
+                self._check_container_active(source_id, expected_generation)
                 with self.db:
+                    self._advance_revision(source_id, collection_id)
+                    if move_from:
+                        self.db.execute("UPDATE collections SET revision=revision+1 WHERE id=?", (move_from,))
                     if previous:
                         self._insert_document(old_stage, source_id, collection_id, previous['path'], previous['content_hash'], previous['mtime'],
                             json.loads(previous['owners']), json.loads(previous['row_links']), previous['title'],
                             {**json.loads(previous['metadata']), '_indexing': True}, previous.get('imported_at'))
                         self.db.execute('UPDATE chunks SET document_id=? WHERE document_id=?', (old_stage, doc_id))
                         self.db.execute('DELETE FROM documents WHERE id=?', (doc_id,))
-                    self._insert_document(doc_id, source_id, collection_id, path, digest, doc.get('mtime'), owners, links, title, metadata)
+                    self._insert_document(doc_id, source_id, collection_id, path, digest, doc.get('mtime'), owners, links, title, metadata,
+                                          revision=int(previous.get('revision') or 1) + 1 if previous else 1)
                     self.db.execute('UPDATE chunks SET document_id=? WHERE document_id=?', (doc_id, stage_id))
                     self.db.execute('DELETE FROM documents WHERE id=?', (stage_id,))
+                published = True
                 if old_stage:
                     self._delete_document_batches(old_stage, batch_size)
             return 1
         except BaseException:
             with guard:
+                # Delete the tracked Chroma IDs directly.  SQLite chunk rows
+                # can already have been cascaded by a container purge, so
+                # relying on _delete_document_batches alone leaks vectors.
+                if not published:
+                    self._delete_vectors(staged_vector_ids)
                 self._delete_document_batches(stage_id, batch_size)
             raise
 
@@ -514,6 +806,10 @@ class DocumentStore:
             "reporting_period_unknown_reason": metadata.get("reporting_period_unknown_reason"),
             "document_subject_unknown_reason": metadata.get("document_subject_unknown_reason"),
             "metadata_method": metadata.get("metadata_method"),
+            "display_name": metadata.get("display_name"),
+            "logical_source_id": metadata.get("logical_source_id"),
+            "document_revision": metadata.get("document_revision", doc.get("revision", 1)),
+            "use_model_metadata": metadata.get("use_model_metadata"),
             "metadata_format_version": metadata.get("metadata_format_version"),
             "parse_warnings": metadata.get("parse_warnings", []),
             "warning_count": metadata.get("warning_count", len(metadata.get("parse_warnings", []))),
@@ -521,7 +817,7 @@ class DocumentStore:
         doc["metadata"] = visible
         doc.update(visible)
         doc["period"] = visible["reporting_period"]
-        doc["display_title"] = doc.get("title") or Path(doc["path"]).name or doc["path"]
+        doc["display_title"] = doc.get("title") or visible.get("display_name") or Path(doc["path"]).name or doc["path"]
         doc["possible_owners"] = []
         for owner in doc["owners"]:
             first_evidence = next(iter(owner.get("evidence") or []), {})
@@ -797,7 +1093,8 @@ class DocumentStore:
         for chunk in chunks:
             chunk.update(chunk_id=chunk["id"], doc_id=document_id, source_id=source_id, collection_id=doc["collection_id"], page=chunk["page_number"])
             chunk.update({field: doc[field] for field in ("collection_name", "title", "display_title", "possible_owners", "reporting_period", "period",
-                "title_unknown_reason", "reporting_period_unknown_reason", "metadata_method", "inference_scope")})
+                "title_unknown_reason", "reporting_period_unknown_reason", "metadata_method", "inference_scope",
+                "display_name", "logical_source_id", "document_revision", "use_model_metadata")})
         doc["chunks"] = chunks
         doc["text"] = "\n\n".join(chunk["text"] for chunk in chunks)
         complete_range = all(chunk.get('page_start') is not None and chunk.get('page_end') is not None for chunk in chunks)
@@ -872,6 +1169,7 @@ class DocumentStore:
             period_boost = 1.0 / 61 if chunk["document_id"] in period_docs else 0.0
             chunk.update(chunk_id=chunk["id"], doc_id=chunk["document_id"], source_id=source_id, collection_id=doc["collection_id"], owners=doc["owners"], row_links=doc["row_links"], score=score + boost + period_boost, owner_boost=boost, period_boost=period_boost, page=chunk["page_number"])
             chunk.update({field: doc[field] for field in ("collection_name", "title", "display_title", "possible_owners", "title_evidence", "title_confidence", "reporting_period", "period", "periods", "dates", "period_conflict",
-                "title_unknown_reason", "reporting_period_unknown_reason", "metadata_method", "inference_scope")})
+                "title_unknown_reason", "reporting_period_unknown_reason", "metadata_method", "inference_scope",
+                "display_name", "logical_source_id", "document_revision", "use_model_metadata")})
             results.append(chunk)
         return sorted(results, key=lambda r: (-r["score"], r["path"], r["char_start"], r["id"]))[:limit]

@@ -54,7 +54,7 @@ _TOOL_SCHEMAS = [
                 }, "required": ["file", "source_id", "state", "progress", "error_code", "starters"], "title": "FileInfo", "type": "object"},
                 "Versions": {"additionalProperties": False, "properties": {
                     "engine": {"anyOf": [{"type": "string"}, {"type": "null"}], "title": "Engine"},
-                    "bridge": {"const": "0.3.0", "title": "Bridge", "type": "string"},
+                    "bridge": {"title": "Bridge", "type": "string"},
                     "schema": {"anyOf": [{"type": "integer"}, {"type": "null"}], "title": "Schema"},
                     "embed_model": {"title": "Embed Model", "type": "string"},
                 }, "required": ["engine", "bridge", "schema", "embed_model"], "title": "Versions", "type": "object"},
@@ -98,7 +98,7 @@ def _local_handshake(message):
         return {"jsonrpc": "2.0", "id": request_id, "result": {
             "protocolVersion": os.environ.get("MCP_PROTOCOL_VERSION", "2025-03-26"),
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "rubik", "version": "0.3.0"},
+            "serverInfo": {"name": "rubik", "version": "0.4.0"},
         }}
     if method == "ping":
         return {"jsonrpc": "2.0", "id": request_id, "result": {}}

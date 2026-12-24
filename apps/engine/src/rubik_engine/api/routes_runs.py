@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -82,6 +82,11 @@ class RunIn(BaseModel):
     #: 回答里能不能带规则草稿（用户说「记住……」时）；访客经分享链接提问时 web 传 false：用主用户的规则答题，但不能替他存规则
     rule_proposals: bool | None = None
     diagnostics: Any = False
+    # Explicit execution mode.  ``None`` keeps the pre-0.4 table behaviour.
+    mode: Literal["tables", "documents", "mixed"] | None = None
+    document_bindings: list[dict[str, Any]] = Field(default_factory=list)
+    run_rules: list[dict[str, Any]] = Field(default_factory=list)
+    session_key: str | None = None
 
 
 class DiagnosisExplainIn(BaseModel):

@@ -90,8 +90,7 @@ for path in sorted(Path("dist/rubik").rglob("*")):
 excluded = {
     "psycopg2", "psycopg2_binary", "oracledb", "clickhouse_connect", "trino", "pyhive",
     "thrift", "thrift_sasl", "pure_sasl", "puresasl", "kazoo", "pymysql", "tkinter",
-    "_tkinter", "_tcl_data", "_tk_data", "pil", "pillow", "pypdfium2", "pypdfium2_raw",
-    "pdfplumber", "pdfminer", "pdfminer_six", "docx", "python_docx", "lxml",
+    "_tkinter", "_tcl_data", "_tk_data", "pil", "pillow",
 }
 for filename, _, _ in files:
     if filename.startswith("rubik/_internal/"):

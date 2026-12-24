@@ -7,7 +7,8 @@ src = root.parent / "engine" / "src"
 sys.path.insert(0, str(src))
 datas, binaries, hidden = [], [], []
 for module in ("rubik_engine", "rubiksql_hb", "heavenbase", "xlrd", "openpyxl", "httpx2", "mcp_types", "chromadb", "onnxruntime",
-               "tokenizers", "sqlalchemy", "sqlglot", "mcp", "uvicorn", "starlette", "dotenv"):
+               "tokenizers", "sqlalchemy", "sqlglot", "mcp", "uvicorn", "starlette", "dotenv",
+               "docx", "lxml", "pdfplumber", "pdfminer", "pypdfium2", "pypdfium2_raw"):
     data, bins, imports = collect_all(module, include_py_files=module in ("rubik_engine","rubiksql_hb","heavenbase"))
     datas.extend(data)
     binaries.extend(bins)
@@ -18,15 +19,14 @@ if version.is_file():
 a = Analysis([str(root / "rubik.py")], pathex=[str(src), str(root)],
              excludes=["psycopg2", "psycopg2_binary", "oracledb", "clickhouse_connect",
                        "trino", "pyhive", "TCLIService", "thrift", "thrift_sasl", "pure_sasl", "kazoo",
-                       "pymysql", "tkinter", "_tkinter", "PIL", "pypdfium2", "pypdfium2_raw",
-                       "pdfplumber", "pdfminer", "docx", "lxml"],
+                       "pymysql", "tkinter", "_tkinter", "PIL", "pillow"],
              runtime_hooks=[str(root / "win_platform.py")],
              hiddenimports=sorted(set(hidden + ["shared","psutil","contract","relay","socksio","cryptography.fernet","ingest","embed","mcp.client.streamable_http",
                 "mcp.server.streamable_http","uvicorn.lifespan.on","uvicorn.protocols.http.h11_impl",
-                "slim_stdio","scope_admin","scope_query"])), datas=datas, binaries=binaries)
+                "slim_stdio","scope_admin","scope_query","knowledge_store","doc_admin"])), datas=datas, binaries=binaries)
 # Package hooks can collect distribution metadata even for excluded imports.
 excluded_distributions = {name.lower() for name in a.excludes} | {
-    "pillow", "python_docx", "pdfminer_six", "puresasl", "_tcl_data", "_tk_data"
+    "pillow", "puresasl", "_tcl_data", "_tk_data"
 }
 
 

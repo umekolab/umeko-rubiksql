@@ -124,7 +124,7 @@ class BridgeCase(unittest.TestCase):
 
 class Group1AuthAndValidation(BridgeCase):
     def test_contract_version_and_identifier_validation(self):
-        self.assertEqual(VERSION, "0.3.0")
+        self.assertEqual(VERSION, "0.4.0")
         self.assertIn("paused", str(FileInfo.model_fields["state"].annotation))
         self.assertIn("chat_model_required", str(FileInfo.model_fields["error_code"].annotation))
         self.assertIn("ambiguous_source", str(Status.model_fields["error_code"].annotation))
