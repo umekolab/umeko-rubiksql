@@ -581,13 +581,16 @@ class Bridge(AdminMixin, QueryMixin):
             # and Project knowledge remains untouched.
             from knowledge_store import mark_deleting, purge_owner
             container_ids = mark_deleting(self.root, 'session', session_id)
+            docs_deferred = []
+            if container_ids or project_id:
+                if not self.started.wait(15) or self.failed or not getattr(self, 'url', None):
+                    raise RuntimeError(START_ERROR)
             for container_id in container_ids:
-                if getattr(self, 'url', None) and self.started.is_set():
-                    try:
-                        self.api('/document-containers/' + container_id, method='DELETE')
-                    except httpx.HTTPStatusError as exc:
-                        if exc.response.status_code != 404:
-                            raise
+                try:
+                    self.api('/document-containers/' + container_id, method='DELETE')
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code != 404:
+                        raise
                 docs = (self.root / 'docs' / container_id).resolve()
                 if self.root.resolve() not in docs.parents:
                     raise ValueError('Unexpected document staging path')
@@ -597,16 +600,14 @@ class Bridge(AdminMixin, QueryMixin):
                         shutil.rmtree(docs)
                         result['removed_files'] += 1
                 except OSError:
-                    result['deferred_deletes'].append(str(docs))
-            purge_owner(self.root, 'session', session_id)
+                    docs_deferred.append(str(docs))
             if project_id:
-                if not self.started.wait(15) or self.failed or not getattr(self, 'url', None):
-                    raise RuntimeError(START_ERROR)
                 payload = {'extra_source_ids': sorted(source_ids)}
                 result.update(self.api('/projects/'+project_id+'?purge_history=true', payload, 'DELETE'))
             elif source_ids:
                 raise RuntimeError('Source project unavailable')
-            deferred = list(result.get('deferred_deletes', []))
+            purge_owner(self.root, 'session', session_id)
+            deferred = docs_deferred + list(result.get('deferred_deletes', []))
             for row in [*files.values(), *session.get('retired', [])]:
                 if not row.get('db'):
                     continue

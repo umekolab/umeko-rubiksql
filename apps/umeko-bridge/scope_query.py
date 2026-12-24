@@ -116,17 +116,17 @@ class QueryMixin:
                 owners.append((kind, entry["id"], 1 if kind == "global" else 2))
         return owners
 
-    def _visible_document_rows(self):
+    def _visible_document_rows(self, scope=None):
         if not (self.root / "knowledge.sqlite3").is_file():
             return []
         from knowledge_store import list_documents
         return [dict(doc, is_document=True, ready=True, scope=kind, scope_id=owner,
                      name=doc["display_name"], engine_id=None, source_id=None)
-                for kind, owner, _ in self._knowledge_owners()
+                for kind, owner, _ in self._knowledge_owners() if not scope or kind == scope
                 for doc in list_documents(self.root, kind, owner)]
 
-    def _document_bindings(self, *, row=None, sql_source=None):
-        docs = self._visible_document_rows()
+    def _document_bindings(self, *, row=None, sql_source=None, scope=None):
+        docs = self._visible_document_rows(scope)
         if row and row.get("is_document"):
             docs = [d for d in docs if d.get("container_id") == row.get("container_id") and
                     d.get("collection_id") == row.get("collection_id")]
@@ -145,8 +145,8 @@ class QueryMixin:
             item["collection_ids"].sort()
         return sorted(bindings.values(), key=lambda item: item["container_id"])
 
-    def _authorized_bindings(self, requested, *, row=None, sql_source=None):
-        permitted = self._document_bindings(row=row, sql_source=sql_source)
+    def _authorized_bindings(self, requested, *, row=None, sql_source=None, scope=None):
+        permitted = self._document_bindings(row=row, sql_source=sql_source, scope=scope)
         if not requested:
             return permitted
         allowed = {str(item.get("container_id")): set(item.get("collection_ids") or ())
@@ -173,7 +173,9 @@ class QueryMixin:
             return False
         if descriptor.get("mode"):
             logical = descriptor.get("source_id")
-            bindings = self._document_bindings(sql_source=logical or "__documents__")
+            bindings = ([] if descriptor["mode"] == "tables" else
+                        self._document_bindings(sql_source=logical or "__documents__",
+                                                scope=descriptor.get("requested_scope")))
             if bindings != descriptor.get("document_bindings", []):
                 return False
             current = self._resolved_rules({"source_id": logical})
@@ -354,13 +356,16 @@ class QueryMixin:
                 output = dict(status=START_ERROR)
             else:
                 descriptor = self.state.get("runs", {}).get(run_id) if run_id else None
-                invalid_snapshot = bool(run_id and isinstance(descriptor, dict) and not self._validate_run_snapshot(descriptor))
+                if isinstance(descriptor, dict) and scope is None:
+                    scope = descriptor.get("requested_scope")
+                invalid_snapshot = bool(run_id and isinstance(descriptor, dict) and (
+                    scope != descriptor.get("requested_scope") or not self._validate_run_snapshot(descriptor)))
                 row, ambiguity = (None, None) if invalid_snapshot else self._resolve_row(source, scope=scope, run_id=run_id)
                 if invalid_snapshot:
                     output = dict(status=CLARIFY_ERROR, error_code="snapshot_changed")
-                elif (source is None and not run_id
+                elif (mode != "tables" and source is None and not run_id
                       and not any(self._state(r) != "failed" for r in self._find_visible(scope=scope))
-                      and (general := [d for d in self._visible_document_rows() if not d["logical_source_id"]])):
+                      and (general := [d for d in self._visible_document_rows(scope) if not d["logical_source_id"]])):
                     row = general[0]
                     mode = "documents"
                 elif ambiguity:
@@ -370,21 +375,9 @@ class QueryMixin:
                 if row is not None and not output:
                     if row.get("is_document"):
                         mode = mode or "documents"
-                    elif mode is None and self._document_bindings(sql_source=row.get("source_id")):
+                    elif mode is None and self._document_bindings(sql_source=row.get("source_id"), scope=scope):
                         mode = "mixed"
-                    if mode == "documents":
-                        row = dict(row)
-                        # A document-only run can search every visible
-                        # scope-wide collection.  The selected document is
-                        # only a routing anchor, never an access narrowing.
-                        row["document_bindings"] = self._authorized_bindings(document_bindings, sql_source="__documents__")
-                    elif mode == "mixed":
-                        row = dict(row)
-                        row["document_bindings"] = self._authorized_bindings(
-                            document_bindings,
-                            sql_source=row.get("logical_source_id") or row.get("source_id") or row.get("engine_id"))
-                    if row.get("is_document"):
-                        row["ready"] = True
+                    row = dict(row, requested_scope=scope)
                 if row is not None and not output and (row.get("is_document") or row.get("ready")):
                     if row.get("is_document"):
                         sid = None
@@ -423,15 +416,6 @@ class QueryMixin:
                         self.pins[sid] -= 1
                         if not self.pins[sid]:
                             del self.pins[sid]
-        elif row is not None and not output:
-            try:
-                output = self.run_question(question, row, run_id, export_dir or folder, call,
-                                           mode=mode, document_bindings=document_bindings,
-                                           run_rules=run_rules, session_key=session_key)
-            except InterruptedError:
-                output = dict(status="cancelled")
-            except Exception:
-                output = dict(status=ASK_ERROR)
         output["duration_ms"] = int((time.perf_counter() - started) * 1000)
         if mode is not None:
             output.setdefault("mode", mode)
@@ -450,12 +434,13 @@ class QueryMixin:
             call.update(self)
         sid = row.get("engine_id") or row.get("source_id") or row.get("source")
         mode = mode or ("documents" if row.get("is_document") else "tables")
-        bindings = document_bindings or row.get("document_bindings") or []
-        bindings = self._authorized_bindings(
-            bindings, sql_source="__documents__" if mode == "documents" else
-            (row.get("logical_source_id") or row.get("source_id") or sid))
-        if mode == "documents" and not bindings:
-            bindings = self._document_bindings(sql_source="__documents__")
+        bindings = []
+        if mode in ("documents", "mixed"):
+            bindings = self._authorized_bindings(
+                document_bindings or row.get("document_bindings"),
+                sql_source="__documents__" if mode == "documents" else
+                (row.get("logical_source_id") or row.get("source_id") or sid),
+                scope=row.get("requested_scope"))
         if run_rules is None:
             run_rules = self._resolved_rules(row)
         active_model = self.active_chat_model_id()
@@ -493,7 +478,7 @@ class QueryMixin:
             if run_id and response is not None and response.status_code in (400, 404, 409, 410, 422):
                 return dict(status=CLARIFY_ERROR, error_code="snapshot_changed")
             raise
-        descriptor = {"source": row.get("source") or sid, "engine_id": sid,
+        descriptor = {"requested_scope": row.get("requested_scope"), "source": row.get("source") or sid, "engine_id": sid,
                       "scope": row.get("scope", "session"), "scope_id": row.get("scope_id"),
                       "source_id": row.get("source_id"), "session_id": self._session_id(),
                       "source_ids": [row.get("source_id")] if sid else [], "engine_ids": [sid] if sid else [],

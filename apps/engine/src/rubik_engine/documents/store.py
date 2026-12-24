@@ -370,8 +370,13 @@ class DocumentStore:
         return result
 
     def _delete_vectors(self, ids):
-        if ids and (self._vectors is not None or (self.root / "chroma").exists()):
-            self._vector_collection().delete(ids=ids)
+        id_list = list(ids)
+        if not id_list or (self._vectors is None and not (self.root / "chroma").exists()):
+            return
+        vectors = self._vector_collection()
+        batch_size = self._chroma.get_max_batch_size()
+        for start in range(0, len(id_list), batch_size):
+            vectors.delete(ids=id_list[start:start + batch_size])
 
     def delete_collection(self, source_id: str, collection_id: str):
         mutation = self._mutation_lock(source_id, collection_id)
@@ -473,7 +478,7 @@ class DocumentStore:
         rows = self._vector_collection().get(where={"source_id": source_id}, include=[])
         ids = rows.get("ids", []) if rows else []
         if ids:
-            self._vectors.delete(ids=ids)
+            self._delete_vectors(ids)
 
     def sync_documents(self, source_id: str, collection_id: str, documents: Iterable,
                        embed_many: Callable | None = None, *, replace_missing: bool = True,

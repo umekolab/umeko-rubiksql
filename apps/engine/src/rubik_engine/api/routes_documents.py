@@ -135,10 +135,10 @@ async def replace_container_document(container_id: str, collection_id: str, docu
                              target=body.target_collection_id)
 
 
-@container_router.delete('/document-containers/{container_id}/collections/{collection_id}/documents/{document_id}', status_code=204)
+@container_router.delete('/document-containers/{container_id}/collections/{collection_id}/documents/{document_id}')
 def delete_container_document(container_id: str, collection_id: str, document_id: str,
                               svc: Services = Depends(services)):
-    svc.documents.delete_container_document(container_id, collection_id, document_id)
+    return svc.documents.delete_container_document(container_id, collection_id, document_id)
 
 
 @container_router.delete('/document-containers/{container_id}', status_code=204)

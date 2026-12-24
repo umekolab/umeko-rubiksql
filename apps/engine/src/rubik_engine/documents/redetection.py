@@ -229,9 +229,12 @@ def progress(store, collection_id, access=None):
                 AND j.status IN ('pending','failed')
                 AND NOT COALESCE(({current_sql()}),0)
             THEN json_extract(j.error,'$.message') END END) AS parameter_error
-        FROM documents d LEFT JOIN metadata_detection_jobs j
+        FROM documents d JOIN collections c ON c.id=d.collection_id
+        LEFT JOIN metadata_detection_jobs j
             ON j.document_id=d.id AND j.version=?
-        WHERE d.collection_id=? AND json_extract(d.metadata,'$._indexing') IS NULL {visibility}''',
+        WHERE d.collection_id=? AND json_extract(d.metadata,'$._indexing') IS NULL
+        AND COALESCE(json_extract(c.metadata,'$.use_model_metadata'),1) != 0
+        AND COALESCE(json_extract(d.metadata,'$.metadata_method'),'') != 'local_only' {visibility}''',
         (*current_parameters(), *current_parameters(), *current_parameters(),
          METADATA_FORMAT_VERSION, collection_id, *parameters)).fetchone()
     result = {'done': row['done'], 'pending': row['total'] - row['done'] - row['failed'], 'failed': row['failed']}

@@ -310,7 +310,7 @@ class DocumentService:
         self.store.delete_document(container_id, collection_id, document_id,
                                        expected_generation=state['generation'],
                                        batch_size=self.settings.embed_batch_size)
-        return {'deleted': document_id}
+        return {'deleted': document_id, 'container': self.container_state(container_id)}
 
     def delete_container(self, container_id):
         self.container_state(container_id)
@@ -865,11 +865,12 @@ class DocumentService:
                 else:
                     # Container imports are local-only. infer_document_metadata
                     # extracts headings and filename hints without a chat call.
-                    metadata = infer_document_metadata(path=path,
+                    metadata = infer_document_metadata(path=display_name or relative,
                         pages=[{**asdict(p), 'chunk_id': None} for p in pages])
-                    heading = next((line.lstrip('# ').strip() for page in pages
-                                    for line in page.text.splitlines() if line.strip()), '')
-                    title = metadata.pop('title', None) or heading[:240] or Path(display_name or relative).stem
+                    # Inference ranks structural headings ahead of filename evidence.
+                    title = metadata.pop('title', None) or Path(display_name or relative).stem
+                    if any(item.get('source') == 'page_heading' for item in metadata.get('title_evidence', [])):
+                        title = title.lstrip('# ').strip() or Path(display_name or relative).stem
                     metadata.update(metadata_method='local_only', metadata_detection_error=None,
                                     display_name=display_name or relative,
                                     use_model_metadata=False, logical_source_id=collection['metadata'].get('logical_source_id'),

@@ -117,8 +117,9 @@ def chat_handler():
             elif getattr(self.server, "mixed", False):
                 if not calls:
                     name, args = "search_documents", dict(query="travel allowance")
-                elif len(calls) == 1:
-                    name, args = "search_documents", dict(query="travel allowance", collection=self.server.excluded)
+                elif len(calls) in (1, 2):
+                    name = "search_documents"
+                    args = dict(query="travel allowance", collection=self.server.excluded[len(calls) - 1])
                 else:
                     name = "ask_user"
                     args = dict(question="Which year?", why_it_matters="Dates differ",
@@ -249,6 +250,9 @@ class Documents(unittest.IsolatedAsyncioTestCase):
         await self.upload(self.c)
         from rubik import SOURCE_ERROR
         self.assertEqual((await self.ask(source="missing"))["status"], SOURCE_ERROR)
+        from knowledge_store import database
+        with database(self.home, write=True) as db:
+            db.execute("UPDATE document_containers SET revision=999 WHERE id=?", (a["container_id"],))
         self.fake.doc_id = a["id"]
         self.fake.rule_id = (await self.http("POST", BASE + "/rules", title="currency", content="Include amount"))["id"]
         answer = await self.ask()
@@ -295,6 +299,8 @@ class Documents(unittest.IsolatedAsyncioTestCase):
         run = resumed["run_id"]
         await self.http("DELETE", BASE + "/documents/" + a["id"])
         reject(SID)
+        self.assertEqual(self.rows("knowledge.sqlite3", "SELECT revision FROM document_containers"),
+                         self.rows("data/documents/documents.sqlite3", "SELECT revision FROM document_containers"))
         self.assertEqual((await self.ask(run_id=run))["status"], CLARIFY_ERROR)
 
     def rows(self, filename, sql, args=()):
@@ -315,11 +321,15 @@ class Documents(unittest.IsolatedAsyncioTestCase):
         docs = self.home / "data/documents"
         dbpath = "data/documents/documents.sqlite3"
         chroma = "data/documents/chroma/chroma.sqlite3"
+        self.assertEqual(self.rows(dbpath, "SELECT title FROM documents WHERE id=?", (c["id"],)), [self.c.stem])
+        self.assertEqual(self.rows(dbpath, "SELECT title FROM documents WHERE id=?", (b["id"],)), ["Bravo"])
         with closing(sqlite3.connect(docs / "documents.sqlite3")) as db, \
              closing(sqlite3.connect(docs / "jobs.sqlite3")) as jobs:
             db.row_factory = sqlite3.Row
             worker = MetadataRedetection(SimpleNamespace(lock=threading.RLock(),
                                           store=SimpleNamespace(db=db), jobs=jobs))
+            from rubik_engine.documents.redetection import progress
+            self.assertEqual(progress(worker.service.store, a["collection_id"])["pending"], 0)
             self.assertIsNone(worker.prepare())
             self.assertEqual(db.execute("SELECT COUNT(*) FROM metadata_detection_jobs").fetchone()[0], 0)
         self.assertEqual(len(self.fake.calls), 0)
@@ -404,15 +414,19 @@ class Documents(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.http("GET", PROJ + "/library"))["counts"],
                          dict(sources=2, documents=3, rules=0))
         self.fake.mixed = True
-        self.fake.excluded = b["collection_id"]
+        self.fake.excluded = [b["collection_id"], ids[1]]
         answer = await self.service.perform(self.settings, "ask", dict(
-            question="travel allowance " + self.fake.excluded, source=ids[0]), asyncio.Event(), SID)
+            question="travel allowance " + " ".join(self.fake.excluded), source=ids[0]), asyncio.Event(), SID)
         self.assertIn("clarification", answer)
         self.assertEqual(answer["mode"], "mixed")
         evidence = str([m["content"] for req in self.fake.calls for m in req["messages"] if m["role"] == "tool"])
         self.assertIn("Alpha", evidence)
         self.assertIn("Charlie", evidence)
         self.assertNotIn("Bravo", evidence)
+        attempts = {json.loads(call["function"]["arguments"]).get("collection")
+                    for req in self.fake.calls for msg in req["messages"] for call in msg.get("tool_calls", [])
+                    if call["function"]["name"] == "search_documents"}
+        self.assertTrue(set(self.fake.excluded) <= attempts)
 
     async def test_rule_precedence_and_admission(self):
         global_path = "/admin/scopes/global"
@@ -475,3 +489,128 @@ class SnapshotPages(unittest.TestCase):
             denied = json.loads(pages.read(result_id))
             self.assertIn("snapshot_changed", denied["error"])
             self.assertNotIn("private text", str(denied))
+
+
+from test_scopes_v3 import BridgeCase, SESSION_A
+
+
+class StageBBridge(BridgeCase):
+    def test_failed_start_retains_mapping_and_deferred_paths_merge(self):
+        from knowledge_store import ensure_container, database
+        from rubik import START_ERROR
+        session = self.session(project=None)
+        cid = ensure_container(self.home, "session", SESSION_A)["container_id"]
+        docs = self.home / "docs" / cid
+        docs.mkdir(parents=True)
+        self.bridge.failed = START_ERROR
+        with self.assertRaises(RuntimeError):
+            self.bridge.delete_session(SESSION_A)
+        with database(self.home) as db:
+            self.assertEqual(db.execute("SELECT id FROM document_containers").fetchone()[0], cid)
+        self.assertTrue(docs.exists())
+        self.bridge.failed = None
+        session["project_id"] = "project"
+        def delete(path, *args, **kwargs):
+            if path.startswith("/projects/"):
+                return dict(deferred_deletes=["sql-pending"])
+            self.assertEqual(path, "/document-containers/" + cid)
+            return {}
+        with patch.object(self.bridge, "api", delete), patch("shutil.rmtree", side_effect=PermissionError):
+            result = self.bridge.delete_session(SESSION_A)
+        self.assertCountEqual(result["deferred_deletes"], ["sql-pending", str(docs)])
+
+    def test_scoped_document_and_tables_only_grants(self):
+        from knowledge_store import ensure_container, upsert_document
+        owners = [("session", SESSION_A), ("global", "global"), ("project", PROJECT)]
+        session = self.session(read_scopes=[dict(kind=k, id=i) for k, i in owners[1:]])
+        for kind, owner in owners:
+            cid = ensure_container(self.home, kind, owner, col=kind)["container_id"]
+            upsert_document(self.home, kind, owner, dict(id=kind, display_name="doc.txt",
+                            format="txt", staged_path="doc.txt", source_path="doc.txt",
+                            container=dict(id=cid, revision=2)), cid, kind)
+        with self.bridge.session_scope(SESSION_A), self.bridge.chat_model_scope("model"):
+            self.bridge.ask("document", scope="session")
+            session["files"]["sales"] = self.row("sales", "sales.xlsx")
+            self.bridge.ask("tables", source="sales", mode="tables")
+        docs, tables = [body for path, body, _ in self.engine.calls if path == "/runs"]
+        self.assertEqual(docs["mode"], "documents")
+        self.assertEqual([b["collection_ids"] for b in docs["document_bindings"]], [["session"]])
+        self.assertEqual(tables["mode"], "tables")
+        self.assertEqual(tables["document_bindings"], [])
+
+
+class StageBStorage(unittest.TestCase):
+    def run_storage(self, method):
+        # Chroma keeps native handles alive until process exit on Windows.
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, "-c",
+                            "from test_wave_documents import StageBStorage; import sys; "
+                            "getattr(StageBStorage(), sys.argv[1])(sys.argv[2])", method, tmp],
+                           cwd=Path(__file__).parent, check=True, stdin=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+    def test_multibatch_chroma_rollback(self):
+        self.run_storage("rollback")
+
+    def rollback(self, tmp):
+        from rubik_engine.documents.store import DocumentStore
+        from contextlib import closing
+        with closing(DocumentStore(tmp)) as store:
+            cid = "dc_0123456789abcdef"
+            col = store.create_container_collection(cid)["id"]
+            vectors = store._vector_collection()
+            failure = RuntimeError("second embedding batch failed")
+            def embed(texts):
+                if texts == ["second"]:
+                    self.assertEqual(vectors.count(), 1)
+                    raise failure
+                return [[1., 0.]]
+            doc = dict(id="new", path="source.txt", content_hash="fixture",
+                       chunks=[dict(text=t, page_number=1) for t in ("first", "second")])
+            with self.assertRaises(RuntimeError) as caught:
+                store.sync_documents(cid, col, [doc], embed_many=embed, batch_size=1, replace_missing=False)
+            self.assertIs(caught.exception, failure)
+            self.assertEqual(vectors.count(), 0)
+            self.assertEqual(store.db.execute(
+                "SELECT count(*) FROM documents WHERE json_extract(metadata,'$._indexing') IS NOT NULL"
+            ).fetchone()[0], 0)
+
+    def test_legacy_catalog_purges(self):
+        self.run_storage("legacy")
+
+    def legacy(self, tmp):
+        from contextlib import closing
+        from types import SimpleNamespace
+        from rubik_engine.catalog.service import CatalogService
+        from rubik_engine.documents.service import DocumentService
+        from rubik_engine.storage.db import Database
+        root = Path(tmp)
+        catalog = CatalogService.__new__(CatalogService)
+        catalog.settings = SimpleNamespace(data_dir=root, knowledge_dir=root / "knowledge")
+        catalog.workspaces = SimpleNamespace(drop=lambda *_: None)
+        catalog.knowledge_state = SimpleNamespace(forget=lambda *_: None)
+        catalog.uploads = SimpleNamespace(discard=lambda *_: None)
+        catalog._link, catalog._link_written_ok, catalog._link_lock = {}, {}, threading.Lock()
+        catalog._source_upload_ids = lambda _: set()
+        catalog.get_source = lambda sid: dict(id=sid, kind="sqlite", active_version=1, last_job=None)
+        catalog._row = lambda sid: dict(id=sid, kind="sqlite", options_json="{}", conn_enc="{}")
+        with closing(Database(root / "engine.db")) as db, closing(DocumentService(catalog.settings, catalog, None)) as service:
+            catalog.db = db
+            catalog.attach_documents(service)
+            store = service.store
+            db.execute("INSERT INTO projects(id,name,created_at) VALUES('p','Project','now')")
+            for sid in ("a", "b"):
+                db.execute("""INSERT INTO sources(id,project_id,name,kind,conn_enc,options_json,
+                           status,active_version,created_at,updated_at)
+                           VALUES(?,'p',?,'sqlite','{}','{}','ready',1,'now','now')""", (sid, sid))
+                col = store.create_collection(sid, sid)["id"]
+                store.sync_documents(sid, col, [dict(id=sid, path=sid+".txt", content_hash="fixture",
+                                     chunks=[dict(text=sid, page_number=1, embedding=[1., 0.])])])
+            vectors = store._vector_collection()
+            self.assertEqual(vectors.count(), 2)
+            catalog.delete_source("a", in_use=False, purge=True, force=False)
+            self.assertEqual(vectors.get(include=["metadatas"])["metadatas"][0]["source_id"], "b")
+            self.assertEqual([r[0] for r in store.db.execute("SELECT source_id FROM collections")], ["b"])
+            catalog.purge_project("p")
+            self.assertEqual(vectors.count(), 0)
+            self.assertEqual(store.db.execute("SELECT count(*) FROM collections").fetchone()[0], 0)

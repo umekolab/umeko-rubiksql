@@ -178,8 +178,12 @@ def _document(row):
     return item
 
 
-def _advance(db, cid, col, now):
-    db.execute("UPDATE document_containers SET revision=revision+1,updated_at=? WHERE id=?", (now, cid))
+def sync_container_revision(db, cid, col, container):
+    """Mirror the engine revision in the document record transaction."""
+    if container["id"] != cid:
+        raise ValueError("unexpected engine container")
+    db.execute("UPDATE document_containers SET revision=?,updated_at=? WHERE id=?",
+               (container["revision"], time.time(), cid))
     db.execute("""UPDATE document_collections SET revision=revision+1
                   WHERE container_id=? AND collection_id=?""", (cid, col))
 
@@ -205,11 +209,11 @@ def upsert_document(root, kind, owner, p, cid, col):
                    (did, cid, col, target[0], p["display_name"], p["source_path"], p["staged_path"],
                     p["format"], p.get("page_count"), p.get("chunk_count"), revision,
                     json.dumps(p.get("warnings") or []), revision, old["created_at"] if old else now, now))
-        _advance(db, cid, col, now)
+        sync_container_revision(db, cid, col, p["container"])
         return _document(db.execute("SELECT * FROM document_records WHERE id=?", (did,)).fetchone())
 
 
-def delete_document(root, kind, owner, did):
+def delete_document(root, kind, owner, did, container):
     with database(root, write=True) as db:
         row = db.execute("""SELECT d.* FROM document_records d JOIN document_containers c
                             ON c.id=d.container_id WHERE d.id=? AND c.owner_kind=? AND c.owner_id=?""",
@@ -217,7 +221,7 @@ def delete_document(root, kind, owner, did):
         if not row:
             return False
         db.execute("DELETE FROM document_records WHERE id=?", (did,))
-        _advance(db, row["container_id"], row["collection_id"], time.time())
+        sync_container_revision(db, row["container_id"], row["collection_id"], container)
         return True
 
 

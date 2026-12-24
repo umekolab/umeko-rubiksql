@@ -1,6 +1,7 @@
 """Wave A P0-1: per-session rules stay isolated on one shared SQL source."""
 
 import asyncio
+import csv
 import json
 import os
 import threading
@@ -178,6 +179,9 @@ class Rules(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(answers[1]["applied_rules"][0]["id"], rule_b["id"])
         self.assertEqual(answers[2]["applied_rules"], [])
         for answer, phrase, total in zip(answers, ("东区含线上", "东区不含线上", "无自定义规则"), (35, 12, 35)):
+            with open(answer["csv"], encoding="utf-8-sig", newline="") as exported:
+                row, = csv.DictReader(exported)
+                self.assertEqual(float(row["total"]), total)
             self.assertIn(phrase, answer["answer"])
             self.assertIn(str(total), answer["answer"])
             self.assertEqual("online='否'" in answer["sql"], total == 12)

@@ -114,8 +114,8 @@ def remove(root, bridge, kind, owner, doc_id):
     with bridge._session_lock(("documents", kind, owner)):
         _ready(bridge, kind, owner)
         old = _current(root, kind, owner, doc_id)
-        bridge.api(f"/document-containers/{old['container_id']}/collections/{old['collection_id']}"
+        reply = bridge.api(f"/document-containers/{old['container_id']}/collections/{old['collection_id']}"
                    f"/documents/{doc_id}", method="DELETE")
-        ok = delete_document(root, kind, owner, doc_id)
+        ok = delete_document(root, kind, owner, doc_id, reply["container"])
         Path(old["staged_path"]).unlink(missing_ok=True)
         return {"deleted_document_id": doc_id, "deleted": ok}

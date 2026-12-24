@@ -168,7 +168,7 @@ class RunService:
                                            for cid, revision in revisions.items()
                                            if cid in requested_revisions):
                 raise Unprocessable("文档集合版本已变化", code="snapshot_changed")
-            if not revisions or item.get("revision", state["revision"]) != state["revision"]:
+            if not revisions:
                 raise Unprocessable("文档容器版本已变化", code="snapshot_changed")
             item["collection_revisions"] = revisions
             item["revision"] = state["revision"]
@@ -1237,7 +1237,7 @@ class RunService:
             held = self._take_suspended(parent) if parent else None
             stored_run = await self._storage(self.db.one, "SELECT scope_json FROM runs WHERE id=?", (run_id,))
             stored_identity = loads(stored_run["scope_json"], {}) if stored_run else {}
-            held_snapshot_ok = self._live_snapshot_matches(
+            held_snapshot_ok = await self._storage(self._live_snapshot_matches,
                 stored_identity.get("run_snapshot", {}), mode=mode, scope=scope_ids,
                 bindings=document_bindings or [], rules=run_rules or [],
                 session_key=stored_identity.get("session_key"))
