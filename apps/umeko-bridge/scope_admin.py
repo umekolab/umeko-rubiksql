@@ -301,7 +301,7 @@ class AdminMixin:
         def cancelled():
             return bool(target.get('cancelled') or row.get('cancelled') or
                         row.get('pending_rebuild') is not target)
-        previous = target.get('baked_descriptions', [])
+        previous = [*target.get('baked_descriptions', []), *target.get('projected_descriptions', [])]
         for _ in range(3):
             if cancelled():
                 return False
@@ -309,10 +309,11 @@ class AdminMixin:
             revision = _knowledge_revision(self.root, kind, owner_id)
             items = list_descriptions(self.root, kind, owner_id, row['source_id'])
             current = {(x['table_name'], x['column_name']) for x in items}
-            deleted = [x for x in previous if (x['table_name'], x['column_name']) not in current]
+            prior = {(x['table_name'], x['column_name']): x for x in previous}
+            deleted = [x for key, x in prior.items() if key not in current]
             if not apply_items(self, target, items, deleted=deleted, cancelled=cancelled):
                 return False
-            previous = items
+            previous = target['projected_descriptions'] = items
             target['build_stage'] = 'validating'
             if cancelled():
                 return False
@@ -322,9 +323,11 @@ class AdminMixin:
             if revision == _knowledge_revision(self.root, kind, owner_id):
                 target.update(applied_revision=revision, build_stage='ready_to_swap')
                 return True
-        target['error'] = 'knowledge changed during rebuild'
-        target['error_code'] = 'knowledge_revision_churn'
-        target['build_stage'] = 'failed'
+        with self.mutex:
+            if not cancelled():
+                target.update(ready=False, error='knowledge changed during rebuild',
+                              error_code='knowledge_revision_churn', build_stage='failed')
+                self.persist()
         return False
 
     def monitor_admin_scopes(self):
@@ -355,6 +358,7 @@ class AdminMixin:
                                     or row.get('cancelled') or current_revision != target.get('applied_revision')):
                                 continue
                             target.update(ready=True, is_candidate=False, state='ready')
+                            target.pop('projected_descriptions', None)
                             target['build_stage'] = 'active'
                             target['updated_at'] = time.time()
                             old = {k: row.get(k) for k in ('db', 'engine_id', 'source_id', 'source')}

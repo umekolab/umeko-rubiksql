@@ -75,6 +75,60 @@ class WaveRebuild(BridgeCase):
         self.assertEqual(list_descriptions(root, "global", "global", sid)[0]["content"], "最新金额")
         self.assertTrue(any(call[2] == "PUT" for call in self.engine.calls))
 
+    def _candidate(self, sid):
+        self.bridge.admin_source("global", "global", sid, "rebuild",
+                                 {"path": str(self._csv())}, None, False)
+        self._run_candidate()
+        active = self.bridge.state["scopes"]["global"]["files"][sid]
+        target = active["pending_rebuild"]
+        self.bridge.refresh(target)
+        return active, target
+
+    def test_delete_between_catchup_and_swap(self):
+        from knowledge_store import create_description, delete_description
+        sid = self._add_ready(self._csv())
+        row, target = self._candidate(sid)
+        item = create_description(self.bridge.root, "global", "global", dict(
+            logical_source_id=sid, table_name="orders", column_name="amount", content="zombie"))
+        self.assertTrue(self.bridge._description_catchup("global", "global", row, target))
+        eid = target["engine_id"]
+        self.assertTrue(any(m == "PUT" and body["source_id"] == eid for _, body, m in self.engine.calls))
+        delete_description(self.bridge.root, "global", "global", item["id"])
+        self.bridge.monitor_admin_scopes()
+        self.assertEqual(row["engine_id"], eid)
+        self.assertTrue(any(m == "DELETE" and "source_id=" + eid in path and "column=amount" in path
+                            for path, _, m in self.engine.calls))
+        self.assertNotIn("zombie", str(self.bridge._resolved_descriptions_for_rows([row])))
+
+    def test_churn_failure_persisted(self):
+        sid = self._add_ready(self._csv())
+        row, target = self._candidate(sid)
+        with patch("scope_admin._knowledge_revision", side_effect=range(6)):
+            self.assertFalse(self.bridge._description_catchup("global", "global", row, target))
+        saved = json.loads(self.bridge.path.read_text("utf8"))
+        failed = saved["scopes"]["global"]["files"][sid]["pending_rebuild"]
+        self.assertEqual(failed["build_stage"], "failed")
+        self.assertEqual(failed["error_code"], "knowledge_revision_churn")
+
+    def test_disabled_session_falls_back_across_rebuild(self):
+        from knowledge_store import create_description
+        from test_scopes_v3 import SESSION_A
+        sid = self._add_ready(self._csv())
+        self.session(read_scopes=["global"])
+        for kind, owner, enabled in [("global", "global", True), ("session", SESSION_A, False)]:
+            create_description(self.bridge.root, kind, owner, dict(logical_source_id=sid,
+                table_name="orders", column_name="amount", content=kind, enabled=enabled))
+        row = self.bridge.state["scopes"]["global"]["files"][sid]
+        def check():
+            with self.bridge.session_scope(SESSION_A):
+                items = self.bridge._resolved_descriptions_for_rows([row])
+            self.assertEqual([i["content"] for i in items], ["global"])
+        check()
+        _, target = self._candidate(sid)
+        self.bridge.monitor_admin_scopes()
+        self.assertEqual(row["engine_id"], target["engine_id"])
+        check()
+
     def test_cancel_rebuild_keeps_e1_active(self):
         sid = self._add_ready(self._csv())
         old = self.bridge.state["scopes"]["global"]["files"][sid]["engine_id"]

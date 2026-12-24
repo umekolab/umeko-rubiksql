@@ -156,6 +156,20 @@ def _query_frame(ws, entities, entity, *, spec=None, scope=None):
 
 
 class RunDescriptionOverlayTests(unittest.TestCase):
+    def test_query_spec_desc_only_raw_table(self):
+        source = _Source()
+        descriptions = [dict(logical_source_id="logical", source_id=source.id,
+                             table_name="orders", column_name="id", content="PRIVATE")]
+        def project(ws, entities, entity, *, spec, scope):
+            rows = ws.query(ColumnEntity).where({"db_id": {"$eq": scope[1]}}).select(
+                "object_id", "desc").execute().rows()
+            return dict(columns=["desc"], rows=[{"desc": r["desc"]} for r in rows],
+                        n=len(rows), truncated=False)
+        with patch.object(main_tools, "_query_frame", side_effect=project), bind_source(
+                source, lambda text: [0.0], "", descriptions):
+            result = main_tools.query_spec(source.id, "column", {"select": ["desc"]})
+        self.assertIn("PRIVATE", str(result))
+
     def test_all_six_tools_are_scoped_to_the_bound_session(self):
         source = _Source()
         descriptions = [{"logical_source_id": "logical", "source_id": source.id, "table_name": "orders", "column_name": "",

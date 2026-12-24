@@ -141,10 +141,13 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(result["status"], "ready")
         self.assertEqual(len(result["items"]), 3)
         self.assertEqual(len(self.server.calls), 0)
-        saved = preview_commit.commit(self.root, self.bridge, "session", "sid", result["preview_id"],
-                                      {"commit_id": "commit-csv-1", "items": result["items"]})
-        self.assertEqual(saved["committed"], 3)
-        self.assertEqual(len(list_descriptions(self.root, "session", "sid")), 3)
+        from scope_admin import AdminError
+        with self.assertRaises(AdminError) as error:
+            preview_commit.commit(self.root, self.bridge, "session", "sid", result["preview_id"],
+                                  {"commit_id": "commit-csv-1", "items": result["items"]})
+        self.assertEqual(error.exception.status, 400)
+        self.assertEqual(error.exception.payload["error_code"], "invalid_items")
+        self.assertFalse(list_descriptions(self.root, "session", "sid"))
 
     def test_nonstandard_json_and_csv_wait_for_explicit_model(self):
         rules = self.root / "rules.json"
@@ -217,6 +220,26 @@ class PreviewTests(unittest.TestCase):
                                   headers={"Authorization":"Bearer "+normal["api_key"]},
                                   json={"messages":[{"role":"user","content":"ask"}]}, trust_env=False)
             response.raise_for_status()
+        finally:
+            self.server.block.set()
+
+    def test_expiry_stops_running_conversion(self):
+        source = self.root / "rules.txt"
+        source.write_text("DELAY", encoding="utf8")
+        self.server.block = threading.Event()
+        self.server.entered = threading.Event()
+        try:
+            job = preview.start_preview(self.root, self.bridge, "rules", "session", "sid",
+                                        {"path": str(source)}, chat=self.chat)
+            self.assertTrue(self.server.entered.wait(10))
+            pid = job["preview_id"]
+            worker = preview._TASKS[pid]
+            preview._PREVIEWS[pid]["expires_at"] = 0
+            self.assertEqual(preview.get_preview(pid)["error_code"], "preview_expired")
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(self.bridge.relay.routes)
+            self.assertEqual(preview._PREVIEWS[pid]["status"], "failed")
         finally:
             self.server.block.set()
 

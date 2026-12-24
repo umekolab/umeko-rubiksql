@@ -350,6 +350,12 @@ class Service:
                     self.bridge.begin()
             return self.bridge
 
+    def ready_bridge(self, kind, owner):
+        from doc_admin import _ready
+        bridge = self.ensure_bridge()
+        _ready(bridge, kind, owner)
+        return bridge
+
     def session_for_token(self, token):
         if not self.host_managed or not token:
             return None
@@ -446,14 +452,14 @@ class Service:
                     chat = admin_chat(request.headers, body)
                 except (ValueError, httpx.InvalidURL) as exc:
                     raise AdminError(400, dict(error='model_required', error_code='model_required')) from exc
-                bridge = self.ensure_bridge()
+                bridge = self.ready_bridge(kind, owner)
                 result = preview.start_preview(root, bridge, body.get('kind'), kind, owner, body, chat=chat)
                 return result, 202 if result['status'] in ('queued', 'running') else 200
             if method == 'POST' and commit:
                 prior = preview_commit.replay(root, kind, owner, pid, body.get('commit_id'))
                 if prior is not None:
                     return prior, 200
-                return preview_commit.commit(root, self.ensure_bridge(), kind, owner, pid, body), 200
+                return preview_commit.commit(root, self.ready_bridge(kind, owner), kind, owner, pid, body), 200
             if pid and not commit and method in ('GET', 'DELETE'):
                 record = preview.get_preview(pid)
                 if (record['owner_kind'], record['owner_id']) != (kind, owner):
@@ -472,9 +478,9 @@ class Service:
                 return dict(scope_id=owner, kind=kind, descriptions=items), 200
             from description_admin import put, remove
             if method == 'PUT' and item_id is None:
-                return put(self.ensure_bridge(), kind, owner, body), 200
+                return put(self.ready_bridge(kind, owner), kind, owner, body), 200
             if method == 'DELETE' and item_id:
-                return remove(self.ensure_bridge(), kind, owner, item_id), 200
+                return remove(self.ready_bridge(kind, owner), kind, owner, item_id), 200
             raise AdminError(400, dict(error='invalid_operation', error_code='invalid_operation'))
 
         # Canonical rules and document metadata are owned by the bridge.  GET

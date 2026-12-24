@@ -19,6 +19,9 @@ class PreviewTransaction(unittest.TestCase):
         self.root = Path(folder.name)
         self.service = shared.Service(host_managed=True)
         self.service.bridge = SimpleNamespace(mutex=threading.RLock(), root=self.root)
+        self.service.bridge.started = threading.Event()
+        self.service.bridge.started.set()
+        self.service.bridge.failed = False
         self.base = '/admin/scopes/global/knowledge/'
         self.input = self.root / 'rules.json'
         self.items = [dict(title='收入', content='只统计已付款订单')]
@@ -51,6 +54,16 @@ class PreviewTransaction(unittest.TestCase):
         self.assertEqual(len(knowledge_store.list_rules(self.root, 'global', 'global')), 1)
         with self.assertRaises(AdminError):
             self.request('POST', commit.replace('global','abc123abc123'), commit_id='one', items=self.items)
+
+    def test_unavailable_engine_does_not_commit(self):
+        result = self.request("POST", self.base + "convert-preview", kind="rules", path=str(self.input))
+        pid = result["preview_id"]
+        self.addCleanup(knowledge_preview._PREVIEWS.pop, pid, None)
+        self.service.bridge.failed = True
+        with self.assertRaisesRegex(RuntimeError, "engine unavailable"):
+            self.request("POST", self.base + "previews/" + pid + "/commit", commit_id="blocked")
+        self.assertFalse(knowledge_store.list_rules(self.root, "global", "global"))
+        self.assertEqual(knowledge_preview.get_preview(pid)["status"], "ready")
 
     def test_cold_descriptions(self):
         self.service.bridge = None

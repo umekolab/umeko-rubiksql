@@ -74,12 +74,16 @@ def commit(root, bridge, kind, owner, preview_id, payload):
         items = payload.get("items", record["items"])
         if not isinstance(items, list) or not items or not all(isinstance(i, dict) for i in items):
             fail("invalid_items", 400)
-        items = [dict(i, logical_source_id=i.get("logical_source_id") or record.get("logical_source_id"))
+        items = [dict(i, logical_source_id=i.get("logical_source_id", record.get("logical_source_id")))
                  for i in items]
-        current = targets(bridge, dict(record, items=items))
-        if any(record["targets"].get(key) != value for key, value in current.items()):
-            fail("schema_changed")
         descriptions = record["kind"] == "descriptions"
+        if descriptions and any(not isinstance(i["logical_source_id"], str)
+                                or not i["logical_source_id"].strip() for i in items):
+            fail("invalid_items", 400)
+        current = targets(bridge, dict(record, items=items))
+        if any(record["targets"][key] != value for key, value in current.items()
+               if key in record["targets"]):
+            fail("schema_changed")
         with store.atomic(root):
             if descriptions:
                 saved = store.upsert_descriptions(root, kind, owner, items)

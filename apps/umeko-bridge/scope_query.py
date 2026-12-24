@@ -145,6 +145,17 @@ class QueryMixin:
             item["collection_ids"].sort()
         return sorted(bindings.values(), key=lambda item: item["container_id"])
 
+    @staticmethod
+    def _merge_document_bindings(bindings):
+        merged = {}
+        for item in bindings:
+            key = item["container_id"]
+            group = merged.setdefault(key, dict(container_id=key, collection_ids=set(), revision=1))
+            group["collection_ids"].update(item.get("collection_ids", ()))
+            group["revision"] = max(group["revision"], item.get("revision", 1))
+        return [dict(merged[key], collection_ids=sorted(merged[key]["collection_ids"]))
+                for key in sorted(merged)]
+
     def _authorized_bindings(self, requested, *, row=None, sql_source=None, scope=None,
                              permitted=None):
         permitted = permitted if permitted is not None else self._document_bindings(
@@ -165,7 +176,7 @@ class QueryMixin:
                 continue
             result.append({"container_id": cid, "collection_ids": cols,
                            "revision": item.get("revision", next((x.get("revision", 1) for x in permitted if str(x.get("container_id")) == cid), 1))})
-        return result
+        return self._merge_document_bindings(result)
 
     def _validate_run_snapshot(self, descriptor):
         if not isinstance(descriptor, dict):
@@ -189,16 +200,7 @@ class QueryMixin:
                 if descriptor["mode"] == "mixed":
                     allowed.extend(self._document_bindings(sql_source="__documents__",
                                                            scope=descriptor.get("requested_scope")))
-                merged = {}
-                for item in allowed:
-                    current = merged.setdefault(item["container_id"],
-                        {"container_id": item["container_id"], "collection_ids": [],
-                         "revision": item.get("revision", 1)})
-                    for cid in item.get("collection_ids", []):
-                        if cid not in current["collection_ids"]:
-                            current["collection_ids"].append(cid)
-                    current["revision"] = max(current["revision"], item.get("revision", 1))
-                bindings = sorted(merged.values(), key=lambda item: item["container_id"])
+                bindings = self._merge_document_bindings(allowed)
             else:
                 bindings = self._document_bindings(sql_source=logical or "__documents__",
                                                    scope=descriptor.get("requested_scope"))
@@ -221,10 +223,11 @@ class QueryMixin:
             revisions = [{"id": rule["id"], "revision": rule["revision"]} for rule in current]
             if revisions != descriptor.get("rule_revisions", []):
                 return False
-            current_desc = self._resolved_descriptions_for_rows(
-                [r for r in self._find_visible(scope=descriptor.get("requested_scope"))
-                 if not source_snaps or any(r.get("source_id") == s.get("source_id")
-                                            for s in source_snaps)])
+            current_desc = []
+            if source_snaps:
+                selected = {s.get("source_id") for s in source_snaps}
+                current_desc = self._resolved_descriptions_for_rows(
+                    [r for r in visible if r.get("source_id") in selected])
             expected_desc = descriptor.get("description_revisions", {}) or {}
             actual_desc = {str(item.get("id")): item.get("revision") for item in current_desc
                            if item.get("id")}
@@ -457,7 +460,7 @@ class QueryMixin:
         for item in rows:
             if item.get("is_document"):
                 continue
-            if not item.get("ready"):
+            if (source is not None or sources is not None) and not item.get("ready"):
                 return [], {"error_code": "source_not_ready", "source": item.get("source_id")}
         return [dict(item) for item in rows], None
 
@@ -477,6 +480,8 @@ class QueryMixin:
         physical = {r.get("source_id") or r.get("engine_id"): r.get("engine_id") for r in rows}
         for kind, owner, rank in owners:
             for item in list_descriptions(self.root, kind, owner):
+                if not item.get("enabled", 1):
+                    continue
                 logical = item.get("logical_source_id")
                 if logical not in selected:
                     continue
@@ -496,8 +501,7 @@ class QueryMixin:
         for item in winners.values():
             item.pop("_owner_rank", None)
         result = [item for item in winners.values()
-                  if bool(item.get("enabled", 1)) and
-                  not (item.get("projection_state") == "unmatched_column" and
+                  if not (item.get("projection_state") == "unmatched_column" and
                        (item.get("projection") or {}).get("engine_id") == item["source_id"])]
         # A rebuilt engine can still contain descriptions that were removed
         # from the canonical store.  Emit explicit empty overlays for those
@@ -583,6 +587,11 @@ class QueryMixin:
                     source, sources, selection, scope=scope, run_id=run_id)
                 if invalid_snapshot:
                     output = dict(status=CLARIFY_ERROR, error_code="snapshot_changed")
+                elif (mode != "tables" and source is None and sources is None and selection is None and not run_id
+                      and not any(r.get("ready") for r in self._find_visible(scope=scope))
+                      and (general := [d for d in self._visible_document_rows(scope) if not d["logical_source_id"]])):
+                    rows = [general[0]]
+                    mode = "documents"
                 elif ambiguity:
                     code = ambiguity.get("error_code")
                     if code == "invalid_selection":
@@ -591,11 +600,6 @@ class QueryMixin:
                         output = dict(status=CLARIFY_ERROR, **ambiguity)
                     else:
                         output = dict(status=SOURCE_ERROR, **ambiguity)
-                elif (mode != "tables" and source is None and sources is None and selection is None and not run_id
-                      and not any(self._state(r) != "failed" for r in self._find_visible(scope=scope))
-                      and (general := [d for d in self._visible_document_rows(scope) if not d["logical_source_id"]])):
-                    rows = [general[0]]
-                    mode = "documents"
                 elif not rows:
                     output = dict(status=CLARIFY_ERROR if run_id else SOURCE_ERROR)
                 if rows and not output:
@@ -623,19 +627,11 @@ class QueryMixin:
                                     scope=scope))
                             if mode == "mixed":
                                 allowed.extend(self._document_bindings(sql_source="__documents__", scope=scope))
-                            merged = {}
-                            for item in allowed:
-                                current = merged.setdefault(item["container_id"],
-                                    {"container_id": item["container_id"], "collection_ids": [],
-                                     "revision": item.get("revision", 1)})
-                                for cid in item.get("collection_ids", []):
-                                    if cid not in current["collection_ids"]:
-                                        current["collection_ids"].append(cid)
-                                current["revision"] = max(current["revision"], item.get("revision", 1))
+                            merged = self._merge_document_bindings(allowed)
                             resolved_bindings = self._authorized_bindings(
-                                document_bindings or list(merged.values()),
+                                document_bindings or merged,
                                 sql_source="__documents__", scope=scope,
-                                permitted=list(merged.values()))
+                                permitted=merged)
                         else:
                             resolved_bindings = self._authorized_bindings(
                                 document_bindings,
@@ -726,23 +722,15 @@ class QueryMixin:
                         sql_source=selected.get("source_id") or selected.get("engine_id"),
                         scope=row.get("requested_scope")))
                 # General documents are valid for a mixed query, then merge
-                # duplicate containers while preserving collection order.
+                # duplicate containers in canonical order.
                 if mode == "mixed":
                     allowed.extend(self._document_bindings(sql_source="__documents__",
                                                            scope=row.get("requested_scope")))
-                merged = {}
-                for item in allowed:
-                    current = merged.setdefault(item["container_id"],
-                        {"container_id": item["container_id"], "collection_ids": [],
-                         "revision": item.get("revision", 1)})
-                    for cid in item.get("collection_ids", []):
-                        if cid not in current["collection_ids"]:
-                            current["collection_ids"].append(cid)
-                    current["revision"] = max(current["revision"], item.get("revision", 1))
-                bindings = self._authorized_bindings(document_bindings or list(merged.values()),
+                merged = self._merge_document_bindings(allowed)
+                bindings = self._authorized_bindings(document_bindings or merged,
                                                      sql_source="__documents__",
                                                      scope=row.get("requested_scope"),
-                                                     permitted=list(merged.values()))
+                                                     permitted=merged)
             else:
                 bindings = self._authorized_bindings(
                     document_bindings or row.get("document_bindings"),

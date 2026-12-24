@@ -283,14 +283,31 @@ def public(record: dict) -> dict:
     return result
 
 
+def _stop_conversion(record):
+    record["_cancel_event"].set()
+    task = record.get("_task")
+    if task:
+        try:
+            task.get_loop().call_soon_threadsafe(task.cancel)
+        except RuntimeError:
+            pass  # Event loop already exited.
+    return record.get("_bridge"), record.get("route")
+
+
 def get_preview(preview_id: str):
+    bridge = route = None
     with _LOCK:
         record=_PREVIEWS.get(preview_id)
         if not record:
             raise AdminError(404, {"error": "preview_not_found", "error_code": "preview_not_found"})
         if _expired(record) and record.get("status") not in {"committed", "cancelled"}:
+            if record["status"] in {"queued", "running"}:
+                bridge, route = _stop_conversion(record)
             record.update(status="failed", error="preview_expired", error_code="preview_expired")
-        return public(record)
+        result = public(record)
+    if bridge and route:
+        bridge.relay.revoke(route)
+    return result
 
 
 def cancel_preview(preview_id: str):
@@ -300,15 +317,8 @@ def cancel_preview(preview_id: str):
             raise AdminError(404, {"error": "preview_not_found", "error_code": "preview_not_found"})
         if record["status"] == "committed":
             raise AdminError(409, dict(error="already_committed", error_code="already_committed"))
-        record["_cancel_event"].set()
         record.update(status="cancelled", error="cancelled", error_code="cancelled", items=[], finished_at=_now())
-        task = record.get("_task")
-        if task:
-            try:
-                task.get_loop().call_soon_threadsafe(task.cancel)
-            except RuntimeError:
-                pass  # Event loop already exited.
-        bridge, route = record.get("_bridge"), record.get("route")
+        bridge, route = _stop_conversion(record)
     if bridge and route:
         bridge.relay.revoke(route)
     return public(record)

@@ -170,8 +170,14 @@ class Documents(unittest.IsolatedAsyncioTestCase):
         fake.calls, fake.clarify, fake.rule_id = [], False, ""
         threading.Thread(target=fake.serve_forever, daemon=True).start()
         self.settings = (f"http://127.0.0.1:{fake.server_port}/v1", "local", "offline")
+        await Documents.start_daemon(self)
+        if self._testMethodName not in {"test_admin_and_cold_reads", "test_first_request_conversion"}:
+            await self.register()
+
+    async def start_daemon(self):
+        import shared
         self.service = shared.Service(host_managed=True, admin_token="local-admin")
-        self.addCleanup(lambda: self.service.bridge and self.service.bridge.close())
+        self.addCleanup(lambda service=self.service: service.bridge and service.bridge.close())
 
         async def capture(server, sockets):
             self.app = server.config.app
@@ -184,8 +190,6 @@ class Documents(unittest.IsolatedAsyncioTestCase):
         self.client = await self.enterAsyncContext(httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1",
             headers={"Authorization": "Bearer local-admin"}))
-        if self._testMethodName != "test_admin_and_cold_reads":
-            await self.register()
 
     async def register(self):
         for sid in (SID, OTHER):

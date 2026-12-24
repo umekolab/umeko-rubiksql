@@ -836,6 +836,9 @@ class RunService:
         requested_descriptions = body.get("run_descriptions")
         if requested_descriptions is not None and self._bounded_descriptions(requested_descriptions) != parent_scope.get("run_descriptions", []):
             raise Conflict("运行描述已变化，不能续跑", code="snapshot_changed")
+        requested_desc_rev = body.get("description_revisions")
+        if requested_desc_rev is not None and requested_desc_rev != parent_scope.get("description_revisions", {}):
+            raise Conflict("描述版本已变化，不能续跑", code="snapshot_changed")
         snapshot = parent_scope.get("run_snapshot") or self._run_snapshot(
             mode=parent_scope.get("mode", "tables"), scope=parent_scope.get("source_ids", []),
             pinned=loads(parent["knowledge_json"], None),
@@ -870,6 +873,8 @@ class RunService:
             request_key=body.get("request_key"), request_identity=request_identity,
             mode=parent_scope.get("mode", "tables"), document_bindings=parent_scope.get("document_bindings", []),
             run_rules=parent_scope.get("run_rules", []), session_key=stored_session,
+            run_descriptions=parent_scope.get("run_descriptions", []),
+            description_revisions=parent_scope.get("description_revisions", {}),
         )
         self.db.execute("UPDATE runs SET status = 'resumed', finished_at = COALESCE(finished_at, ?) WHERE id = ?", (now_iso(), parent_id))
         return run

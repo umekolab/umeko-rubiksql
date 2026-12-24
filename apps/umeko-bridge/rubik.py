@@ -353,6 +353,7 @@ class Bridge(AdminMixin, QueryMixin):
         if re.fullmatch(r'[A-Za-z0-9_-]{43}',self.state['secret']):
             self.state['secret']+='='
         self.relay=None
+        self.url = None
         self.chat_gate=threading.RLock()
         self.rebound = {}
         self.model_lock = threading.RLock()

@@ -262,17 +262,18 @@ class MainWorkspace:
                 content = ""
             item = {"content": str(content), "origin": "run"}
             index = self._descriptions["ColumnEntity" if column else "TableEntity"]
-            index[(table, column)] = item
-            if raw.get("source_id") and raw.get("logical_source_id"):
-                table = RelationIdentifier(schema="main", relation=table).stable_id
-                index[(table, column)] = item
-            # Some projections request only desc and object_id. Resolve IDs
-            # locally, without adding run values to the shared metadata cache.
+            raw_table = table
+            candidates = [raw_table]
+            if "." not in raw_table:
+                candidates.append(RelationIdentifier(schema="main", relation=raw_table).stable_id)
+            # A desc-only projection can identify a row solely by object_id.
             from .projected_rows import source_rows
             entity = self.workspace.entities.Column if column else self.workspace.entities.Table
-            filters = dict(table_name=table, name=column) if column else dict(name=table)
-            for match in source_rows(self.workspace, entity, self.source_id, ["object_id"], equal=filters):
-                index[("id", str(match["object_id"]))] = item
+            for candidate in candidates:
+                index[(candidate, column)] = item
+                filters = dict(table_name=candidate, name=column) if column else dict(name=candidate)
+                for match in source_rows(self.workspace, entity, self.source_id, ["object_id"], equal=filters):
+                    index[("id", str(match["object_id"]))] = item
         if not self.rule_owner:
             return
         cached = getattr(self.workspace, "cached_metadata", None)
