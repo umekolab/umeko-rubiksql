@@ -197,9 +197,14 @@ def tools(dispatch):
     @mcp.tool()
     async def ask(question: str, ctx: Context, source: str | None = None, run_id: str | None = None,
                   scope: Literal['session','project','global'] | None = None,
-                  sources: list[str] | None = None, selection: Literal['all_ready'] | None = None) -> dict:
+                  sources: list[str] | None = None, selection: Literal['all_ready'] | None = None,
+                  choice: str | None = None, request_id: str | None = None,
+                  delivery: Literal['blocking', 'progressive'] | None = None) -> dict:
         """提问，或用 run_id 回答澄清问题。返回所用文件、答案、SQL 和完整 CSV 路径。"""
         args = dict(question=question, source=source, run_id=run_id, scope=scope)
+        for key, value in (('choice', choice), ('request_id', request_id), ('delivery', delivery)):
+            if value is not None:
+                args[key] = value
         if sources is not None:
             args['sources'] = sources
         if selection is not None:
@@ -422,7 +427,7 @@ class Service:
             # Serialize canonical rule mutations with the final rebuild swap.
             bridge = self.bridge
             if (bridge and request.method != 'GET' and
-                    re.fullmatch(r'/admin/(sessions|scopes)/[^/]+/rules(?:/[^/]+)?', request.url.path)):
+                    re.fullmatch(r'/admin/(sessions|scopes)/[^/]+/(?:rules|examples|synonyms)(?:/[^/]+)?', request.url.path)):
                 with bridge.mutex:
                     return self._admin_request(root, request, body)
             return self._admin_request(root, request, body)
@@ -432,7 +437,7 @@ class Service:
             raise
 
     def _admin_request(self, root, request, body):
-        from scope_admin import read_sources, AdminError
+        from scope_admin import read_sources, AdminError, EXTENSIONS
         path = request.url.path
         method = request.method
         params = request.query_params
@@ -440,6 +445,48 @@ class Service:
             return self.register_session(body.get('session_id'), body.get('token'),
                                          body.get('export_dir', MISSING),
                                          body.get('read_scopes', MISSING)), 200
+
+        run = re.fullmatch(r'/admin/sessions/([^/]+)/runs/([a-zA-Z0-9_-]+)'
+                           r'(?:/(events|cancel|resume|diagnosis|number-provenance|frames/([a-zA-Z0-9_-]+)(/export)?))?', path)
+        if run:
+            from run_public import route
+            sid = run[1]
+            validate_owner('session', sid)
+            return route(self.ready_bridge('session', sid), *run.groups(), request, body)
+
+        overlay = re.fullmatch(r'/admin/(sessions|scopes)/([^/]+)/(synonyms|examples|knowledge/library)(?:/([^/]+))?', path)
+        if overlay:
+            import knowledge_store as store
+            group, owner, resource, item = overlay.groups()
+            kind = 'session' if group == 'sessions' else ('global' if owner == 'global' else 'project')
+            validate_owner(kind, owner)
+            if resource == 'knowledge/library':
+                if method == 'GET' and not item:
+                    return store.library(root, kind, owner), 200
+                raise ValueError('invalid library operation')
+            singular = resource[:-1]
+            args = root, kind, owner
+            if method == 'GET':
+                items = getattr(store, 'list_' + resource)(*args, source_id=params.get('source_id'))
+                if not item:
+                    return {'scope_id': owner, 'kind': kind, resource: items}, 200
+                result = next((v for v in items if v['id'] == item), None)
+            elif method == 'POST' and not item:
+                return getattr(store, 'create_' + singular)(*args, body), 201
+            elif method in ('PUT', 'PATCH', 'DELETE') and item:
+                try:
+                    if method == 'DELETE':
+                        deleted = getattr(store, 'delete_' + singular)(*args, item, body.get('revision'))
+                        result = {'deleted_' + singular + '_id': item} if deleted else None
+                    else:
+                        result = getattr(store, 'update_' + singular)(*args, item, body)
+                except store.RevisionConflict as exc:
+                    raise AdminError(409, {'error': 'knowledge_conflict', 'error_code': 'knowledge_conflict'}) from exc
+            else:
+                raise ValueError('invalid knowledge operation')
+            if result is None:
+                raise AdminError(404, {'error': singular + '_not_found'})
+            return result, 200
 
         knowledge = re.fullmatch(
             r'/admin/(sessions|scopes)/([^/]+)/knowledge/(convert-preview|previews/([^/]+)(/commit)?)', path)
@@ -591,7 +638,7 @@ class Service:
                 if not isinstance(body.get('path'), str):
                     raise ValueError('invalid path')
                 file = Path(body['path'])
-                if file.suffix.lower() not in ('.csv', '.xlsx', '.xls') or not file.is_file():
+                if file.suffix.lower() not in EXTENSIONS or not file.is_file():
                     raise ValueError('invalid file')
             body = {k: body[k] for k in ('name', 'path') if k in body}
         elif method == 'DELETE' and source and operation in (None, 'rebuild'):
@@ -773,6 +820,7 @@ class Service:
         call=None
         if name=='ask':
             call=Call()
+            call.stages=deque()
             try:
                 requested=base64.b64decode(h.get('X-Rubik-Export-Dir','')).decode()
             except (ValueError,UnicodeError):
@@ -804,10 +852,12 @@ class Service:
                     await notice(ctx,seconds,WAITING if b.state.get('rebuild') else BUSY)
                     interval=1
                 else:
-                    if seconds and name=='ask':
-                        await notice(ctx,seconds,f'正在查数据，已用 {seconds} 秒。')
-                    interval=10
+                    while call and call.stages:
+                        await notice(ctx,seconds,call.stages.popleft())
+                    interval=.2 if call else 10
                 await asyncio.wait({task},timeout=interval)
+            while call and call.stages:
+                await notice(ctx,int(time.monotonic()-start),call.stages.popleft())
             return task.result()
         finally:
             self.disconnect(ident)
@@ -965,7 +1015,8 @@ async def daemon(host_managed=False):
                 if not isinstance(body, dict):
                     raise ValueError('invalid body')
                 payload, status = await asyncio.to_thread(service.admin_request, root, request, body)
-                response = JSONResponse(payload, status)
+                from starlette.responses import StreamingResponse
+                response = payload if isinstance(payload, StreamingResponse) else JSONResponse(payload, status)
             except AdminError as exc:
                 response = JSONResponse(exc.payload, exc.status)
             except (ValueError, TypeError, httpx.InvalidURL):

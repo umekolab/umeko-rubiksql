@@ -124,7 +124,7 @@ class BridgeCase(unittest.TestCase):
 
 class Group1AuthAndValidation(BridgeCase):
     def test_contract_version_and_identifier_validation(self):
-        self.assertEqual(VERSION, "0.4.0")
+        self.assertEqual(VERSION, "0.5.0")
         self.assertIn("paused", str(FileInfo.model_fields["state"].annotation))
         self.assertIn("chat_model_required", str(FileInfo.model_fields["error_code"].annotation))
         self.assertIn("ambiguous_source", str(Status.model_fields["error_code"].annotation))
@@ -182,7 +182,7 @@ class Group1AuthAndValidation(BridgeCase):
                 with self.assertRaises(ValueError):
                     service.admin_request(self.home, request(base, "POST"), invalid)
         payload = {"error": {"code": "source_in_use", "detail": {"active_asks": 1}}}
-        self.assertEqual(admin_engine_error(httpx.Response(409, json=payload)), payload)
+        self.assertEqual(admin_engine_error(httpx.Response(409, json=payload)), dict(payload, error_code="source_in_use"))
         self.assertEqual(admin_engine_error(httpx.Response(503, text="invalid")), {"error":"engine_error"})
 
     def test_corrupt_history_paginates_valid_records(self):

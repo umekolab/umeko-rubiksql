@@ -288,5 +288,5 @@ class LiveBlueGreen(unittest.IsolatedAsyncioTestCase):
         for word in ("已移除说明", "废弃规则", "旧金额"):
             self.assertNotIn(word, prompt)
         final = await self.http("GET", PROJ + "/library")
-        self.assertEqual(final["counts"], dict(sources=1, documents=1, rules=1))
+        self.assertEqual(final["counts"], dict(sources=1, documents=1, rules=1, synonyms=0, examples=0))
         self.assertEqual(final["documents"][0]["id"], doc["id"])

@@ -77,7 +77,7 @@ assert 'Charlie' in _pdfium_text(c, 0)
             root.mkdir(parents=True)
             bundle["write_capabilities"](REPO / "apps", root)
             self.assertEqual(json.loads((root / "capabilities.json").read_text()), dict(
-                bridge_version="0.4.0", protocol_version=4, capabilities=contract.CAPABILITIES,
+                bridge_version="0.5.0", protocol_version=5, capabilities=contract.CAPABILITIES,
                 document_formats=contract.DOCUMENT_FORMATS))
         spec = Path(__file__).with_name("rubik.spec").read_text()
         excluded = spec.split("excludes=")[1].split("]")[0] + spec.split("excluded_distributions =")[1]
@@ -211,7 +211,7 @@ class Documents(unittest.IsolatedAsyncioTestCase):
     async def test_admin_and_cold_reads(self):
         import contract
         health = await self.http("GET", "/health")
-        self.assertEqual(health["protocol_version"], 4)
+        self.assertEqual(health["protocol_version"], 5)
         self.assertEqual(health["document_formats"], contract.DOCUMENT_FORMATS)
         self.assertEqual(health["capabilities"], contract.CAPABILITIES)
         self.assertNotIn("capabilities", await self.http("GET", "/health?live=1"))
@@ -439,7 +439,7 @@ class Documents(unittest.IsolatedAsyncioTestCase):
         b = await self.upload(self.b, PROJ, logical_source_id=ids[1])
         await self.upload(self.c, PROJ)
         self.assertEqual((await self.http("GET", PROJ + "/library"))["counts"],
-                         dict(sources=2, documents=3, rules=0))
+                         dict(sources=2, documents=3, rules=0, synonyms=0, examples=0))
         self.fake.mixed = True
         self.fake.excluded = [b["collection_id"], ids[1]]
         answer = await self.service.perform(self.settings, "ask", dict(

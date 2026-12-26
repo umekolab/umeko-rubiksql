@@ -231,6 +231,10 @@ class QueryMixin:
             expected_desc = descriptor.get("description_revisions", {}) or {}
             actual_desc = {str(item.get("id")): item.get("revision") for item in current_desc
                            if item.get("id")}
+            overlays = self._overlays([r for r in visible if r.get("source_id") in selected]
+                                      if source_snaps else [])
+            if any(overlays[k] != descriptor.get(k, {}) for k in ("synonym_revisions", "example_revisions")):
+                return False
             if actual_desc != expected_desc:
                 return False
         return True
@@ -469,6 +473,25 @@ class QueryMixin:
             return self._resolved_rules(rows[0])
         return self._resolved_rules({}, selected={r.get("source_id") for r in rows})
 
+    def _overlays(self, rows):
+        from knowledge_store import list_synonyms, list_examples
+        physical = {r["source_id"]: r["engine_id"] for r in rows
+                    if r.get("engine_id") and r.get("source_id")}
+        result = {}
+        for key, reader in (("synonym", list_synonyms), ("example", list_examples)):
+            items = []
+            for kind, owner, _ in self._knowledge_owners() if physical else ():
+                for item in reader(self.root, kind, owner, enabled=True):
+                    logical = item.get("logical_source_id")
+                    if logical and logical not in physical:
+                        continue
+                    if key == "example" and not item.get("verified_by_user"):
+                        continue
+                    items.append(dict(item, source_id=physical.get(logical)))
+            result["run_" + key + "s"] = items
+            result[key + "_revisions"] = {item["id"]: item["revision"] for item in items}
+        return result
+
     def _resolved_descriptions_for_rows(self, rows):
         try:
             from knowledge_store import list_descriptions
@@ -562,7 +585,8 @@ class QueryMixin:
 
     def ask(self, question, source=None, run_id=None, folder=None, call=None, *, scope=None,
             export_dir=None, mode=None, document_bindings=None, run_rules=None,
-            session_key=None, sources=None, selection=None):
+            session_key=None, sources=None, selection=None, request_id=None, choice=None,
+            delivery=None):
         from rubik import START_ERROR, CLARIFY_ERROR, SOURCE_ERROR, ASK_ERROR
         started = time.perf_counter()
         self.started.wait()
@@ -581,6 +605,8 @@ class QueryMixin:
                 descriptor = self.state.get("runs", {}).get(run_id) if run_id else None
                 if isinstance(descriptor, dict) and scope is None:
                     scope = descriptor.get("requested_scope")
+                if isinstance(descriptor, dict):
+                    mode = mode or descriptor.get("mode")
                 invalid_snapshot = bool(run_id and isinstance(descriptor, dict) and (
                     scope != descriptor.get("requested_scope") or not self._validate_run_snapshot(descriptor)))
                 rows, ambiguity = ([], None) if invalid_snapshot else self._resolve_many(
@@ -638,6 +664,7 @@ class QueryMixin:
                                 sql_source="__documents__" if mode == "documents" else
                                 (row.get("source_id") or row.get("engine_id")), scope=scope)
                     resolved_descriptions = self._resolved_descriptions_for_rows(rows)
+                    overlays = self._overlays(rows)
                 if rows and not output and (row.get("is_document") or all(r.get("ready") for r in rows)):
                     for item in rows:
                         eid = item.get("engine_id")
@@ -663,7 +690,8 @@ class QueryMixin:
                 # or non-empty description overlays.
                 if len(rows) > 1:
                     question_kwargs["selected_rows"] = rows
-                row = dict(row, _run_snapshot=(resolved_bindings or [], resolved_descriptions))
+                row = dict(row, _overlays=overlays, _request_id=request_id, _choice=choice, _delivery=delivery,
+                           _run_snapshot=(resolved_bindings or [], resolved_descriptions))
                 output = self.run_question(question, row, run_id, export_dir or folder, call,
                                            **question_kwargs)
             except InterruptedError:
@@ -689,7 +717,10 @@ class QueryMixin:
                 output.setdefault(key, row.get(key))
             if len(rows) > 1:
                 output.setdefault("source_ids", [r.get("source_id") for r in rows])
+        pending_journal = output.pop("_journal", None)
         self._record_history(question, row, output, call=call)
+        if pending_journal:
+            pending_journal.follow(row, output)
         return output
 
     def run_question(self, question, row, run_id, export_dir=None, call=None, *, mode=None,
@@ -759,7 +790,8 @@ class QueryMixin:
         owner_secret = str(self.state.get("secret", "")).encode("utf8")
         owner_key = hmac.new(owner_secret, b"umeko-desktop-owner-v1", hashlib.sha256).hexdigest()[:16]
         if run_id:
-            body = dict(resume_run_id=run_id, answer={"text": question}, chat_model_id=chat_model_id,
+            body = dict(resume_run_id=run_id, answer={k: v for k, v in
+                        (("choice", row.get("_choice")), ("text", question)) if v}, chat_model_id=chat_model_id,
                         session_key=session_key or self._session_id(), document_bindings=bindings,
                         run_rules=run_rules or [], run_descriptions=run_descriptions or [],
                         description_revisions={str(r.get("id")): r.get("revision")
@@ -774,6 +806,8 @@ class QueryMixin:
                                                for r in (run_descriptions or []) if r.get("id")},
                         session_key=session_key or self._session_id(), owner_key=owner_key,
                         rule_proposals=True)
+        overlays = row.get("_overlays") or self._overlays(selected_rows)
+        body.update({k: v for k, v in overlays.items() if v})
         try:
             rid = self.api("/runs", body)["run_id"]
         except Exception as exc:
@@ -797,6 +831,11 @@ class QueryMixin:
                       "description_revisions": {str(r.get("id")): r.get("revision")
                                                 for r in (run_descriptions or [])
                                                 if isinstance(r, dict) and r.get("id")}}
+        from run_public import Journal, observer
+        descriptor.update({k: overlays[k] for k in ("synonym_revisions", "example_revisions")})
+        descriptor["chat_model_id"] = chat_model_id
+        journal = Journal(self, descriptor, rid, question, row.get("_request_id"),
+                          row.get("_delivery") == "progressive", call)
         with self.mutex:
             self.state.setdefault("runs", {})[rid] = descriptor
             self.pending[rid] = time.monotonic() + 600
@@ -805,7 +844,12 @@ class QueryMixin:
         if call:
             call.update(self, run=root)
         try:
-            run = self.wait(root, ("done", "suspended", "cancelled"))
+            token = observer.set(journal)
+            try:
+                run = self.wait(root, ("done", "suspended", "cancelled"))
+                journal.observe(run)
+            finally:
+                observer.reset(token)
         except RuntimeError as exc:
             if "cancel" in str(exc).lower() or bool(getattr(call, "cancelled", False)):
                 return dict(data=row.get("name"), source=row.get("source") or sid,
@@ -821,97 +865,92 @@ class QueryMixin:
                       used_sources=[], citations=[], applied_rules=[], sql_frames=[])
         if len(selected_rows) > 1:
             output.update(data=", ".join(r["name"] for r in selected_rows), source_ids=logical_ids)
-        if run.get("status") == "cancelled":
-            output["status"] = "cancelled"
-            return output
-        if run.get("status") == "suspended":
-            output["clarification"] = run.get("clarification")
-            output["status"] = "clarify"
-            return output
-        result = run.get("result") or {}
-        frames = result.get("frames") or run.get("frames") or []
-        frames = [f for f in frames if f.get("kind", "sql") == "sql"] if mode != "documents" else []
-        main = next((f for f in frames if f.get("frame_id") == result.get("main_frame_id")),
-                    frames[-1] if frames else None)
-        output.update(answer=result.get("answer_markdown"), sql=None, csv=None,
-                      mode=mode, used_sources=result.get("used_sources", []),
-                      citations=result.get("citations", []), applied_rules=result.get("applied_rules", []),
-                      rule_proposal=result.get("rule_proposal"), description_proposal=result.get("description_proposal"))
-        if frames:
-            by_engine = {r.get("engine_id"): r.get("source_id") for r in selected_rows}
-            sql_frames = []
-            for frame in frames:
-                if frame.get("kind", "sql") != "sql":
-                    continue
-                eid = frame.get("engine_id") or frame.get("source_id") or frame.get("db_id") or (sid if len(selected_rows) == 1 else None)
-                sql_frames.append({"frame_id": frame.get("frame_id"),
-                                   "source_id": by_engine.get(eid, frame.get("source_id")),
-                                   "engine_id": eid, "sql": frame.get("sql"),
-                                   "row_count": frame.get("row_count")})
-            output["sql_frames"] = sql_frames
+        snap = journal.snap
+        output.update({k: v for k, v in snap.items() if k not in
+                       ("status", "duration_ms", "question", "session_id", "export")})
+        if run["status"] == "cancelled":
+            return dict(output, status="cancelled")
+        if run["status"] == "suspended":
+            return dict(output, status="clarify")
+        if output["sql_frames"]:
             output["source_ids"] = logical_ids
-        if main and mode != "documents":
-            output["sql"] = main.get("sql")
-            if call:
-                call.update(self)
-            task = self.api(root + "/frames/" + main["frame_id"] + "/export", {})
-            url = root + "/exports/" + task["export_id"]
-            if call:
-                call.update(self, export=url)
-            export_job = self.wait(url, ("success", "cancelled"))
-            if isinstance(export_job, dict) and export_job.get("status") == "cancelled":
-                return dict(output, status="cancelled")
-            row_count = export_job.get("row_count") if isinstance(export_job, dict) else None
-            if row_count is None and isinstance(export_job, dict):
-                result_obj = export_job.get("result")
-                if isinstance(result_obj, dict):
-                    row_count = result_obj.get("row_count")
-            if row_count is None:
-                row_count = main.get("row_count")
-            output["row_count"] = row_count
-            fallback = self.root / "exports"
-            if self._session_id():
-                fallback /= self._session_id()
-            if export_dir:
-                export_dir = checked_path("RUBIK_EXPORT_DIR", export_dir)
-            # An invalid requested folder falls back to the bridge-owned
-            # session directory.  ``checked_path`` intentionally returns
-            # ``None`` instead of raising for a Windows path-limit violation.
-            folders = [export_dir, fallback] if export_dir is not None else [fallback]
-            for folder in folders:
-                created = False
-                try:
-                    folder.mkdir(parents=True, exist_ok=True)
-                    for _ in range(8):
-                        path = folder / export_filename(row.get("name", "数据"))
-                        try:
-                            with path.open("xb") as out:
-                                created = True
-                                with self.http.stream("GET", self.url + url + "/download",
-                                                      headers=self.headers) as response:
-                                    response.raise_for_status()
-                                    for chunk in response.iter_bytes():
-                                        out.write(chunk)
-                            output["csv"] = str(path)
-                            break
-                        except FileExistsError:
-                            created = False
-                    else:
-                        raise FileExistsError("export filename collision")
-                    if output.get("csv"):
-                        break
-                except (OSError, ValueError):
-                    if created:
-                        path.unlink(missing_ok=True)
-                    if folder == fallback:
-                        raise
-                except Exception:
-                    if created:
-                        path.unlink(missing_ok=True)
-                    raise
+            physical = {r.get("source_id"): r.get("engine_id") for r in selected_rows}
+            output["sql_frames"] = [dict(f, engine_id=physical.get(f["source_id"]))
+                                    for f in snap["sql_frames"]]
+        if snap["main_frame_id"] and not journal.progressive:
+            self.export_frame_file(root, snap["main_frame_id"], row, export_dir, output, call)
+            if output.get("csv"):
+                from run_public import exported
+                exported(self, descriptor, snap["main_frame_id"], output["csv"])
+        output.setdefault("status", "ok")
+        if snap["auxiliary_pending"]:
+            output["_journal"] = journal
         return output
 
-    def _record_history(self, question, row, output, *, call=None, error=None):
+    def export_frame_file(self, root, fid, row, export_dir, output, call=None):
+        from rubik import checked_path, export_filename
+        main = dict(frame_id=fid, row_count=output.get("row_count"))
+        if call:
+            call.update(self)
+        task = self.api(root + "/frames/" + main["frame_id"] + "/export", {})
+        url = root + "/exports/" + task["export_id"]
+        if call:
+            call.update(self, export=url)
+        export_job = self.wait(url, ("success", "cancelled"))
+        if isinstance(export_job, dict) and export_job.get("status") == "cancelled":
+            output["status"] = "cancelled"
+            return output
+        row_count = export_job.get("row_count") if isinstance(export_job, dict) else None
+        if row_count is None and isinstance(export_job, dict):
+            result_obj = export_job.get("result")
+            if isinstance(result_obj, dict):
+                row_count = result_obj.get("row_count")
+        if row_count is None:
+            row_count = main.get("row_count")
+        output["row_count"] = row_count
+        fallback = self.root / "exports"
+        if self._session_id():
+            fallback /= self._session_id()
+        if export_dir:
+            export_dir = checked_path("RUBIK_EXPORT_DIR", export_dir)
+        # An invalid requested folder falls back to the bridge-owned
+        # session directory.  ``checked_path`` intentionally returns
+        # ``None`` instead of raising for a Windows path-limit violation.
+        folders = [export_dir, fallback] if export_dir is not None else [fallback]
+        for folder in folders:
+            created = False
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                for _ in range(8):
+                    path = folder / export_filename(row.get("name", "数据"))
+                    try:
+                        with path.open("xb") as out:
+                            created = True
+                            with self.http.stream("GET", self.url + url + "/download",
+                                                  headers=self.headers) as response:
+                                response.raise_for_status()
+                                for chunk in response.iter_bytes():
+                                    out.write(chunk)
+                        output["csv"] = str(path)
+                        break
+                    except FileExistsError:
+                        created = False
+                else:
+                    raise FileExistsError("export filename collision")
+                if output.get("csv"):
+                    break
+            except (OSError, ValueError):
+                if created:
+                    path.unlink(missing_ok=True)
+                if folder == fallback:
+                    raise
+            except Exception:
+                if created:
+                    path.unlink(missing_ok=True)
+                raise
+        return output
+
+    def _record_history(self, question, row, output, *, call=None, error=None, replace=False):
         """Append one terminal ask outcome to the bounded session JSONL log."""
         sid = self._session_id()
         if not sid or sid in getattr(self, "deleting_sessions", set()):
@@ -921,7 +960,7 @@ class QueryMixin:
         status = output.get("status") if isinstance(output, dict) else None
         if cancelled or status == "cancelled":
             status = "cancelled"
-        elif "clarification" in output:
+        elif output.get("clarification"):
             status = "clarify"
         elif error or output.get("error_code") or status not in (None, "ok"):
             status = "error"
@@ -943,7 +982,8 @@ class QueryMixin:
             "answer_preview": str(answer or "")[:300], "error": err,
         }
         if isinstance(output, dict):
-            for key in ("mode", "source_ids", "sql_frames", "used_sources", "citations", "applied_rules", "rule_proposal", "description_proposal"):
+            for key in ("request_id", "followups", "chart", "number_check", "warnings", "main_frame_id",
+                        "revision", "auxiliary_pending", "clarification", "mode", "source_ids", "sql_frames", "used_sources", "citations", "applied_rules", "rule_proposal", "description_proposal"):
                 if key in output:
                     record[key] = output[key]
         root = Path(self.root) / "history"
@@ -964,8 +1004,16 @@ class QueryMixin:
                         records = [json.loads(line) for line in path.read_text("utf8").splitlines() if line.strip()]
                     except (OSError, ValueError):
                         records = []
-                records.append(record)
-                if len(records) > 500:
+                if replace:
+                    for i in reversed(range(len(records))):
+                        if records[i].get("run_id") == record["run_id"]:
+                            records[i] = dict(record, timestamp=records[i]["timestamp"])
+                            break
+                    else:
+                        return
+                else:
+                    records.append(record)
+                if replace or len(records) > 500:
                     records = records[-500:]
                     tmp = path.with_name("." + path.name + ".tmp")
                     tmp.write_text("".join(json.dumps(item, ensure_ascii=False) + "\n" for item in records), "utf8")

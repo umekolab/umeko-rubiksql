@@ -103,7 +103,7 @@ def _readonly_sqlite_uri(path):
     through SQLite's URI read-only mode means validation and the Online Backup
     API cannot create a journal, WAL, or schema change in the user's file.
     """
-    return f"file:{Path(path).resolve()}?mode=ro"
+    return Path(path).resolve().as_uri() + "?mode=ro"
 
 
 def _copy_sqlite_snapshot(root, path):

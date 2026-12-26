@@ -15,7 +15,8 @@ if sys.platform == 'win32' and not getattr(sys, 'frozen', False):
 os.environ['PYTHON_DOTENV_DISABLED'] = '1'
 if (__name__ == '__main__' and os.environ.get('RUBIK_SHARED_MODE') == '1'
         and (len(sys.argv) == 1 or sys.argv[1] not in
-             ('daemon', 'launch-daemon', 'engine', 'embed', '--sqlite-smoke', '--multiprocessing-fork'))):
+             ('daemon', 'launch-daemon', 'engine', 'embed', 'number-provenance',
+              '--sqlite-smoke', '--multiprocessing-fork'))):
     from slim_stdio import main
     raise SystemExit(main())
 
@@ -312,7 +313,7 @@ def bind_services(services, chat, embedding):
             models.update_embedding(item.id, dict(base_url=embedding['base_url']))
 
 
-from scope_admin import AdminMixin, _inspect
+from scope_admin import AdminMixin, _inspect, _managed_snapshot_path
 from scope_query import QueryMixin
 
 
@@ -530,7 +531,7 @@ class Bridge(AdminMixin, QueryMixin):
                         with self.session_scope(session_id):
                             for _, row in rows:
                                 if row.get('converting') and 'profile_columns' not in row:
-                                    self.schedule(Path(row['path']), row)
+                                    self.schedule(_managed_snapshot_path(self.root, row) or Path(row['path']), row)
                     self.persist()
             if any(row.get('replace_job') for _, row in rows):
                 self.replace_builds(only=session_id)
@@ -620,9 +621,17 @@ class Bridge(AdminMixin, QueryMixin):
                     result['removed_files'] += 1
                 except OSError:
                     with self.mutex:
-                        self.state['retired'].append(dict(key='', db=row['db'], detached=True,
-                                                          session_deleted=True))
+                        self.state['retired'].append(dict(
+                            key='', db=row['db'], snapshot_path=row.get('snapshot_path'),
+                            detached=True, session_deleted=True))
                     deferred.append(str(path))
+                snapshot = _managed_snapshot_path(self.root, row)
+                if snapshot is not None:
+                    try:
+                        snapshot.unlink(missing_ok=True)
+                        result['removed_files'] += 1
+                    except OSError:
+                        deferred.append(str(snapshot))
             history = self.root/'history'/(session_id+'.jsonl')
             try:
                 history.unlink(missing_ok=True)
@@ -770,7 +779,7 @@ class Bridge(AdminMixin, QueryMixin):
                 self.configure_chat()
                 for row in list(self.state['files'].values()):
                     if row.get('converting'):
-                        self.schedule(Path(row['path']), row)
+                        self.schedule(_managed_snapshot_path(self.root, row) or Path(row['path']), row)
             if not dimension:
                 self.activate(name, self.relay.embed_endpoint(name), info['data'][0]['dimensions'])
             with self.mutex:
@@ -1254,6 +1263,9 @@ class Bridge(AdminMixin, QueryMixin):
                 db=(self.root/old['db']).resolve()
                 if db.parent==self.root and db.suffix=='.sqlite':
                     db.unlink(missing_ok=True)
+                snapshot = _managed_snapshot_path(self.root, old)
+                if snapshot is not None:
+                    snapshot.unlink(missing_ok=True)
                 with self.mutex:
                     active = self.state._active.get()
                     if active is not None and sid:
@@ -1413,18 +1425,29 @@ class Bridge(AdminMixin, QueryMixin):
                 self.persist()
 
     def wait(self, url, expected):
+        from run_public import observer
+        watch = observer.get()
+        deadline = None
         while not self.closing.is_set():
             job = self.api(url)
+            if watch:
+                watch.observe(job)
             if job['status'] in expected:
                 if url.startswith('/runs/') and '/exports/' not in url and job['status']=='done':
                     result = job.get('result')
+                    pending = (result or {}).get('auxiliary_pending', job.get('auxiliary_pending'))
+                    if pending and not (watch and watch.progressive):
+                        deadline = deadline or time.monotonic() + 45
+                        if time.monotonic() < deadline:
+                            self.closing.wait(.2)
+                            continue
                     if result is None:
                         self.closing.wait(.5)
                         continue
                 return job
             if job['status'] in ('failed', 'cancelled', 'incomplete', 'paused'):
                 raise RuntimeError(message(job.get('failure') or job.get('error') or job['status']))
-            self.closing.wait(.5)
+            self.closing.wait(.15 if watch else .5)
         raise RuntimeError('Bridge stopped')
 
     def switch(self,settings):
@@ -1527,6 +1550,7 @@ if __name__ == '__main__':
             print('SQLite parse and execution', db.execute(query.sql(dialect='sqlite')).fetchone())
     elif sys.argv[1:2] == ['engine']:
         import uvicorn
+        os.environ['RUBIK_PYTHON_WORKSPACE_ENABLED'] = '0'
         from rubik_engine.main import create_app
         app = create_app(console=False)
         if sys.argv[3:4] == ['--bind-services']:
@@ -1535,6 +1559,13 @@ if __name__ == '__main__':
     elif sys.argv[1:2] == ['embed']:
         from embed import serve
         serve(int(sys.argv[2]), *sys.argv[3:5])
+    elif sys.argv[1:2] == ['number-provenance']:
+        # Number provenance is launched by the engine as a child process.  In
+        # a frozen build the executable has no Python ``-c`` entry point, so
+        # the worker is exposed as a small explicit subcommand.  Keep the
+        # argument parser and output contract in the engine module itself.
+        from rubik_engine.runs.number_provenance_worker import main
+        main()
     else:
         from shared import main
         main()

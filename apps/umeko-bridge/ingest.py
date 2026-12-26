@@ -150,7 +150,7 @@ def _copy_sqlite(path: Path, dest: Path, progress=None):
         with path.open('rb') as stream:
             if stream.read(16) != b'SQLite format 3\x00':
                 raise ValueError('invalid sqlite header')
-        uri = f'file:{path.resolve()}?mode=ro'
+        uri = path.resolve().as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True)) as source:
             source.execute('PRAGMA query_only=ON')
             check = source.execute('PRAGMA integrity_check').fetchone()

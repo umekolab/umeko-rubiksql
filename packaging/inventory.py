@@ -89,7 +89,7 @@ for path in sorted(Path("dist/rubik").rglob("*")):
 # Check the frozen tree, including data copied by indirect PyInstaller hooks.
 excluded = {
     "psycopg2", "psycopg2_binary", "oracledb", "clickhouse_connect", "trino", "pyhive",
-    "thrift", "thrift_sasl", "pure_sasl", "puresasl", "kazoo", "pymysql", "tkinter",
+    "thrift", "thrift_sasl", "pure_sasl", "puresasl", "kazoo", "pymysql", "scipy", "tkinter",
     "_tkinter", "_tcl_data", "_tk_data", "pil", "pillow",
 }
 for filename, _, _ in files:

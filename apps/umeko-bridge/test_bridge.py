@@ -762,16 +762,13 @@ class Contracts(unittest.TestCase):
         got=self.b.ask('订单的金额总共是多少？',None,None)
         elapsed=time.monotonic()-started
         self.assertIn('answer',got)
-        self.assertLess(elapsed,7)
+        self.assertFalse(got["auxiliary_pending"])
+        self.assertGreaterEqual(got["revision"], 2)
         self.assertGreater(Path(got['csv']).stat().st_size,0)
         self.assertTrue(fake.wording.wait(3))
         url='/runs/'+got['run_id']
         result=self.b.api(url)['result']
-        self.assertTrue(result.get('auxiliary_pending'))
-        until=time.monotonic()+40
-        while result.get('auxiliary_pending') and time.monotonic()<until:
-            time.sleep(.25)
-            result=self.b.api(url)['result']
+        self.assertEqual(result["answer_markdown"], got["answer"])
         self.assertFalse(result.get('auxiliary_pending'))
         self.assertTrue(result.get('auxiliary_updated'))
         print('foreground_s',elapsed,'wording_delay_s',7,'settled',result.get('auxiliary_updated'))

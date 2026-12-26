@@ -83,6 +83,9 @@ _TOOL_SCHEMAS = [
             "source": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Source"},
             "sources": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}], "default": None, "title": "Sources"},
             "selection": {"anyOf": [{"const": "all_ready", "type": "string"}, {"type": "null"}], "default": None, "title": "Selection"},
+            "choice": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Choice"},
+            "request_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Request Id"},
+            "delivery": {"anyOf": [{"enum": ["blocking", "progressive"], "type": "string"}, {"type": "null"}], "default": None, "title": "Delivery"},
             "run_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Run Id"},
             "scope": {"anyOf": [{"enum": ["session", "project", "global"], "type": "string"}, {"type": "null"}], "default": None, "title": "Scope"},
         }, "required": ["question"], "title": "askArguments", "type": "object"},
@@ -100,7 +103,7 @@ def _local_handshake(message):
         return {"jsonrpc": "2.0", "id": request_id, "result": {
             "protocolVersion": os.environ.get("MCP_PROTOCOL_VERSION", "2025-03-26"),
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "rubik", "version": "0.4.0"},
+            "serverInfo": {"name": "rubik", "version": "0.5.0"},
         }}
     if method == "ping":
         return {"jsonrpc": "2.0", "id": request_id, "result": {}}

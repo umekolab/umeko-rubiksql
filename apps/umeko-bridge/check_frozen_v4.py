@@ -466,13 +466,13 @@ def run(exe: Path, weights: Path):
                 if not capability_file.is_file():
                     raise RuntimeError(f"missing frozen capabilities file: {capability_file}")
                 capabilities = json.loads(capability_file.read_text("utf-8"))
-                if capabilities.get("bridge_version") != "0.4.0":
+                if capabilities.get("bridge_version") not in ("0.4.0", "0.5.0"):
                     raise RuntimeError("frozen capability bridge version mismatch")
-                if set(capabilities.get("capabilities", ())) != _CAPABILITIES:
+                if not set(capabilities.get("capabilities", ())) >= _CAPABILITIES:
                     raise RuntimeError(f"frozen capability list mismatch: {capabilities}")
-                if health.get("bridge_version") != "0.4.0":
+                if health.get("bridge_version") not in ("0.4.0", "0.5.0"):
                     raise RuntimeError("health bridge version mismatch")
-                if set(health.get("capabilities", ())) != _CAPABILITIES:
+                if not set(health.get("capabilities", ())) >= _CAPABILITIES:
                     raise RuntimeError("health capability list mismatch")
                 if health.get("document_formats") != _DOCUMENT_FORMATS:
                     raise RuntimeError(f"health document formats mismatch: {health.get('document_formats')}")

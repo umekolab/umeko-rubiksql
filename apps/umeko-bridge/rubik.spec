@@ -19,11 +19,11 @@ if version.is_file():
 a = Analysis([str(root / "rubik.py")], pathex=[str(src), str(root)],
              excludes=["psycopg2", "psycopg2_binary", "oracledb", "clickhouse_connect",
                        "trino", "pyhive", "TCLIService", "thrift", "thrift_sasl", "pure_sasl", "kazoo",
-                       "pymysql", "tkinter", "_tkinter", "PIL", "pillow"],
+                       "rubik_engine.runs.python_worker", "pymysql", "scipy", "tkinter", "_tkinter", "PIL", "pillow"],
              runtime_hooks=[str(root / "win_platform.py")],
              hiddenimports=sorted(set(hidden + ["shared","psutil","contract","relay","socksio","cryptography.fernet","ingest","embed","mcp.client.streamable_http",
                 "mcp.server.streamable_http","uvicorn.lifespan.on","uvicorn.protocols.http.h11_impl",
-                "slim_stdio","scope_admin","scope_query","knowledge_store","doc_admin",
+                "slim_stdio","scope_admin","scope_query","run_public","knowledge_store","doc_admin",
                 "description_admin","knowledge_preview","preview_commit",
                 "rubik_engine.runs.number_provenance_worker"])), datas=datas, binaries=binaries)
 # Package hooks can collect distribution metadata even for excluded imports.
@@ -33,6 +33,8 @@ excluded_distributions = {name.lower() for name in a.excludes} | {
 
 
 def keep_data(item):
+    if Path(item[0]).name == "python_worker.py":
+        return False
     name = Path(item[0]).parts[0].lower()
     if name.endswith((".dist-info", ".egg-info")):
         name = name.split("-", 1)[0]
