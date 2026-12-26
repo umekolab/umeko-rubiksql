@@ -320,8 +320,23 @@ class RealCSVStress(documents.Documents):
         library = await self.http("GET", f"/admin/sessions/{documents.SID}/library")
         self.assertTrue(library.get("synonyms"), library)
         self.assertTrue(library.get("examples"), library)
+        hidden_example = await self.http(
+            "POST", f"/admin/sessions/{documents.SID}/examples",
+            logical_source_id="src_" + "f" * 16, question="不可见问题",
+            sql="SELECT hidden_overlay_value", referenced_tables=["denied_table"],
+            verified_by_user=True)
+        before = len(self.fake.calls)
+        overlay_answer = await self.service.perform(self.settings, "ask",
+            {"question": "再次统计订单行数", "sources": [sid]},
+            asyncio.Event(), documents.SID)
+        self.assertNotEqual(overlay_answer.get("status"), "error", overlay_answer)
+        context = json.dumps(self.fake.calls[before:], ensure_ascii=False)
+        self.assertIn("SELECT COUNT", context.upper())
+        self.assertIn("订单", context)
+        self.assertNotIn("hidden_overlay_value", context)
         await self.http("DELETE", f"/admin/sessions/{documents.SID}/synonyms/{synonym['id']}")
         await self.http("DELETE", f"/admin/sessions/{documents.SID}/examples/{example['id']}")
+        await self.http("DELETE", f"/admin/sessions/{documents.SID}/examples/{hidden_example['id']}")
         diagnosis = await self.http("GET", f"/admin/sessions/{documents.SID}/runs/{rid}/diagnosis")
         self.assertIsInstance(diagnosis, dict)
 
