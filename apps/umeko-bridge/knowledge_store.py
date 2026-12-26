@@ -17,11 +17,38 @@ CREATE TABLE IF NOT EXISTS document_records(id TEXT PRIMARY KEY,container_id TEX
 CREATE TABLE IF NOT EXISTS knowledge_projections(item_id TEXT NOT NULL,engine_id TEXT NOT NULL,applied_revision INTEGER NOT NULL,state TEXT NOT NULL,error TEXT,updated_at REAL NOT NULL,PRIMARY KEY(item_id,engine_id));
 CREATE TABLE IF NOT EXISTS knowledge_revisions(scope_key TEXT PRIMARY KEY,revision INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS knowledge_preview_commits(commit_id TEXT PRIMARY KEY,preview_id TEXT NOT NULL,owner_kind TEXT NOT NULL,owner_id TEXT NOT NULL,response_json TEXT NOT NULL,created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS knowledge_synonyms(
+ id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 1,
+ scope TEXT NOT NULL, scope_id TEXT NOT NULL, logical_source_id TEXT,
+ table_name TEXT, column_name TEXT, synonym TEXT NOT NULL, canonical TEXT NOT NULL,
+ enabled INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_synonyms_owner
+ ON knowledge_synonyms(scope,scope_id,logical_source_id,table_name,column_name);
+CREATE TABLE IF NOT EXISTS knowledge_examples(
+ id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 1,
+ scope TEXT NOT NULL, scope_id TEXT NOT NULL, logical_source_id TEXT,
+ question TEXT NOT NULL, sql TEXT NOT NULL, referenced_tables_json TEXT NOT NULL DEFAULT '[]',
+ notes TEXT, origin_run_id TEXT, origin_frame_id TEXT,
+ verified_by_user INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1,
+ updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_examples_owner
+ ON knowledge_examples(scope,scope_id,logical_source_id);
 '''
 
 from contextlib import contextmanager
 
 _ACTIVE_DB = threading.local()
+
+
+class RevisionConflict(ValueError):
+    """Raised when an optimistic knowledge update uses a stale revision."""
+
+    def __init__(self, expected, current):
+        self.expected = expected
+        self.current = current
+        super().__init__(f"revision conflict: expected {expected}, current {current}")
 
 
 def path_for(root):
@@ -483,12 +510,264 @@ def delete_document(root, kind, owner, did, container):
         return True
 
 
+# v0.5 run-level knowledge overlays.  These are kept in dedicated tables so
+# old v0.4 knowledge.sqlite3 files can be opened and migrated without changing
+# the canonical rule/description representation.
+def _overlay_scope(kind, owner):
+    _owner(kind, owner)
+    return kind, owner
+
+
+def _optional_text(payload, field):
+    value = payload.get(field)
+    if value is not None and not isinstance(value, str):
+        raise ValueError("invalid " + field)
+    return value
+
+
+def _overlay_row(row, *, example=False):
+    item = dict(row)
+    item["enabled"] = bool(item.get("enabled", 1))
+    if example:
+        item["verified_by_user"] = bool(item.get("verified_by_user", 0))
+        item["referenced_tables"] = json.loads(item.pop("referenced_tables_json") or "[]")
+    return item
+
+
+def _overlay_table_exists(db, table):
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone())
+
+
+def list_synonyms(root, kind, owner, *, source_id=None, table_name=None, enabled=None):
+    _overlay_scope(kind, owner)
+    with database(root) as db:
+        if db is None or not _overlay_table_exists(db, "knowledge_synonyms"):
+            return []
+        sql = "SELECT * FROM knowledge_synonyms WHERE scope=? AND scope_id=?"
+        params = [kind, owner]
+        if source_id is not None:
+            sql += " AND logical_source_id=?"
+            params.append(source_id)
+        if table_name is not None:
+            sql += " AND table_name=?"
+            params.append(table_name)
+        if enabled is not None:
+            sql += " AND enabled=?"
+            params.append(int(bool(enabled)))
+        sql += " ORDER BY updated_at DESC,id"
+        return [_overlay_row(row) for row in db.execute(sql, params)]
+
+
+def _validate_synonym(payload, current=None):
+    item = dict(current or {})
+    item.setdefault("logical_source_id", None)
+    item.setdefault("table_name", None)
+    item.setdefault("column_name", None)
+    for field in ("logical_source_id", "table_name", "column_name"):
+        if field in payload:
+            item[field] = _optional_text(payload, field)
+    for field in ("synonym", "canonical"):
+        if field in payload:
+            value = payload[field]
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("invalid " + field)
+            item[field] = value
+    if not item.get("synonym") or not item.get("canonical"):
+        raise ValueError("synonym and canonical are required")
+    if "enabled" in payload:
+        if not isinstance(payload["enabled"], bool):
+            raise ValueError("invalid enabled")
+        item["enabled"] = payload["enabled"]
+    item.setdefault("enabled", True)
+    return item
+
+
+def create_synonym(root, kind, owner, payload):
+    _overlay_scope(kind, owner)
+    item = _validate_synonym(payload)
+    now = time.time()
+    item.update(id="synonym_" + uuid4().hex[:16], revision=1, scope=kind,
+                scope_id=owner, updated_at=now)
+    with database(root, write=True) as db:
+        db.execute("""INSERT INTO knowledge_synonyms
+            (id,revision,scope,scope_id,logical_source_id,table_name,column_name,
+             synonym,canonical,enabled,updated_at)
+            VALUES(:id,:revision,:scope,:scope_id,:logical_source_id,:table_name,
+             :column_name,:synonym,:canonical,:enabled,:updated_at)""", item)
+        _bump_revision(db, kind, owner)
+    return item
+
+
+def update_synonym(root, kind, owner, synonym_id, payload):
+    _overlay_scope(kind, owner)
+    expected = payload.get("revision")
+    if not isinstance(expected, int) or isinstance(expected, bool):
+        raise ValueError("revision is required")
+    with database(root, write=True) as db:
+        row = db.execute("SELECT * FROM knowledge_synonyms WHERE id=? AND scope=? AND scope_id=?",
+                         (synonym_id, kind, owner)).fetchone()
+        if not row:
+            return None
+        if int(row["revision"]) != expected:
+            raise RevisionConflict(expected, int(row["revision"]))
+        item = _validate_synonym(payload, _overlay_row(row))
+        now = time.time()
+        revision = expected + 1
+        db.execute("""UPDATE knowledge_synonyms SET logical_source_id=?,table_name=?,column_name=?,
+                     synonym=?,canonical=?,enabled=?,revision=?,updated_at=? WHERE id=?""",
+                   (item.get("logical_source_id"), item.get("table_name"), item.get("column_name"),
+                    item["synonym"], item["canonical"], int(item["enabled"]), revision, now, synonym_id))
+        _bump_revision(db, kind, owner)
+        out = _overlay_row(db.execute("SELECT * FROM knowledge_synonyms WHERE id=?", (synonym_id,)).fetchone())
+        return out
+
+
+def delete_synonym(root, kind, owner, synonym_id, revision=None):
+    _overlay_scope(kind, owner)
+    with database(root, write=True) as db:
+        row = db.execute("SELECT revision FROM knowledge_synonyms WHERE id=? AND scope=? AND scope_id=?",
+                         (synonym_id, kind, owner)).fetchone()
+        if not row:
+            return False
+        if revision is not None:
+            if not isinstance(revision, int) or isinstance(revision, bool):
+                raise ValueError("invalid revision")
+            if int(row[0]) != revision:
+                raise RevisionConflict(revision, int(row[0]))
+        db.execute("DELETE FROM knowledge_synonyms WHERE id=?", (synonym_id,))
+        _bump_revision(db, kind, owner)
+        return True
+
+
+def list_examples(root, kind, owner, *, source_id=None, enabled=None):
+    _overlay_scope(kind, owner)
+    with database(root) as db:
+        if db is None or not _overlay_table_exists(db, "knowledge_examples"):
+            return []
+        sql = "SELECT * FROM knowledge_examples WHERE scope=? AND scope_id=?"
+        params = [kind, owner]
+        if source_id is not None:
+            sql += " AND logical_source_id=?"
+            params.append(source_id)
+        if enabled is not None:
+            sql += " AND enabled=?"
+            params.append(int(bool(enabled)))
+        sql += " ORDER BY updated_at DESC,id"
+        return [_overlay_row(row, example=True) for row in db.execute(sql, params)]
+
+
+def _validate_example(payload, current=None):
+    item = dict(current or {})
+    item.setdefault("logical_source_id", None)
+    item.setdefault("notes", None)
+    item.setdefault("origin_run_id", None)
+    item.setdefault("origin_frame_id", None)
+    for field in ("logical_source_id", "question", "sql"):
+        if field in payload:
+            value = payload[field]
+            if not isinstance(value, str) or (field != "logical_source_id" and not value.strip()):
+                raise ValueError("invalid " + field)
+            item[field] = value
+    if not item.get("question") or not item.get("sql"):
+        raise ValueError("question and sql are required")
+    if "referenced_tables" in payload:
+        value = payload["referenced_tables"]
+        if not isinstance(value, list) or not value or not all(isinstance(x, str) and x for x in value):
+            raise ValueError("invalid referenced_tables")
+        item["referenced_tables"] = value
+    else:
+        item.setdefault("referenced_tables", [])
+    for field in ("notes", "origin_run_id", "origin_frame_id"):
+        if field in payload:
+            item[field] = _optional_text(payload, field)
+    if "verified_by_user" in payload:
+        if not isinstance(payload["verified_by_user"], bool):
+            raise ValueError("invalid verified_by_user")
+        item["verified_by_user"] = payload["verified_by_user"]
+    if "enabled" in payload:
+        if not isinstance(payload["enabled"], bool):
+            raise ValueError("invalid enabled")
+        item["enabled"] = payload["enabled"]
+    item.setdefault("verified_by_user", False)
+    if item["verified_by_user"] is not True:
+        raise ValueError("verified_by_user must be true")
+    if not item.get("referenced_tables"):
+        raise ValueError("referenced_tables is required")
+    item.setdefault("enabled", True)
+    return item
+
+
+def create_example(root, kind, owner, payload):
+    _overlay_scope(kind, owner)
+    item = _validate_example(payload)
+    now = time.time()
+    item.update(id="example_" + uuid4().hex[:16], revision=1, scope=kind,
+                scope_id=owner, updated_at=now)
+    with database(root, write=True) as db:
+        encoded_tables = json.dumps(item["referenced_tables"], ensure_ascii=False)
+        db.execute("""INSERT INTO knowledge_examples
+            (id,revision,scope,scope_id,logical_source_id,question,sql,
+             referenced_tables_json,notes,origin_run_id,origin_frame_id,
+             verified_by_user,enabled,updated_at)
+            VALUES(:id,:revision,:scope,:scope_id,:logical_source_id,:question,:sql,
+             :referenced_tables_json,:notes,:origin_run_id,:origin_frame_id,
+             :verified_by_user,:enabled,:updated_at)""",
+                   {**item, "referenced_tables_json": encoded_tables,
+                    "verified_by_user": int(item["verified_by_user"]), "enabled": int(item["enabled"])})
+        _bump_revision(db, kind, owner)
+    return item
+
+
+def update_example(root, kind, owner, example_id, payload):
+    _overlay_scope(kind, owner)
+    expected = payload.get("revision")
+    if not isinstance(expected, int) or isinstance(expected, bool):
+        raise ValueError("revision is required")
+    with database(root, write=True) as db:
+        row = db.execute("SELECT * FROM knowledge_examples WHERE id=? AND scope=? AND scope_id=?",
+                         (example_id, kind, owner)).fetchone()
+        if not row:
+            return None
+        if int(row["revision"]) != expected:
+            raise RevisionConflict(expected, int(row["revision"]))
+        item = _validate_example(payload, _overlay_row(row, example=True))
+        now = time.time()
+        revision = expected + 1
+        db.execute("""UPDATE knowledge_examples SET logical_source_id=?,question=?,sql=?,
+                     referenced_tables_json=?,notes=?,origin_run_id=?,origin_frame_id=?,
+                     verified_by_user=?,enabled=?,revision=?,updated_at=? WHERE id=?""",
+                   (item.get("logical_source_id"), item["question"], item["sql"],
+                    json.dumps(item["referenced_tables"], ensure_ascii=False), item.get("notes"),
+                    item.get("origin_run_id"), item.get("origin_frame_id"), int(item["verified_by_user"]),
+                    int(item["enabled"]), revision, now, example_id))
+        _bump_revision(db, kind, owner)
+        return _overlay_row(db.execute("SELECT * FROM knowledge_examples WHERE id=?", (example_id,)).fetchone(), example=True)
+
+
+def delete_example(root, kind, owner, example_id, revision=None):
+    _overlay_scope(kind, owner)
+    with database(root, write=True) as db:
+        row = db.execute("SELECT revision FROM knowledge_examples WHERE id=? AND scope=? AND scope_id=?",
+                         (example_id, kind, owner)).fetchone()
+        if not row:
+            return False
+        if revision is not None:
+            if not isinstance(revision, int) or isinstance(revision, bool):
+                raise ValueError("invalid revision")
+            if int(row[0]) != revision:
+                raise RevisionConflict(revision, int(row[0]))
+        db.execute("DELETE FROM knowledge_examples WHERE id=?", (example_id,))
+        _bump_revision(db, kind, owner)
+        return True
+
+
 def library(root, kind, owner):
     from scope_admin import read_sources
     file = Path(root) / "bridge.json"
     state = json.loads(file.read_text("utf8")) if file.exists() else {}
     result = dict(sources=read_sources(root, state, kind, owner)["sources"],
-                  documents=list_documents(root, kind, owner), rules=list_rules(root, kind, owner))
+                  documents=list_documents(root, kind, owner), rules=list_rules(root, kind, owner),
+                  synonyms=list_synonyms(root, kind, owner), examples=list_examples(root, kind, owner))
     result["counts"] = {key: len(items) for key, items in result.items()}
     return result
 
@@ -510,11 +789,20 @@ def purge_owner(root, kind, owner):
                                         (kind, owner))]
         item_ids = [r[0] for r in db.execute("SELECT id FROM knowledge_items WHERE owner_kind=? AND owner_id=? AND kind IN ('rule','description')",
                                              (kind, owner))]
+        overlay_tables = [table for table in ("knowledge_synonyms", "knowledge_examples")
+                          if _overlay_table_exists(db, table)]
+        overlay_counts = {table: int(db.execute(f"SELECT COUNT(*) FROM {table} WHERE scope=? AND scope_id=?",
+                                                (kind, owner)).fetchone()[0]) for table in overlay_tables}
         if item_ids:
             db.executemany("DELETE FROM knowledge_projections WHERE item_id=?", ((x,) for x in item_ids))
         db.execute("DELETE FROM document_containers WHERE owner_kind=? AND owner_id=?", (kind, owner))
         db.execute("DELETE FROM knowledge_items WHERE owner_kind=? AND owner_id=?", (kind, owner))
         db.execute("DELETE FROM knowledge_preview_commits WHERE owner_kind=? AND owner_id=?", (kind, owner))
+        for table in overlay_tables:
+            db.execute(f"DELETE FROM {table} WHERE scope=? AND scope_id=?", (kind, owner))
         for _ in item_ids:
             _bump_revision(db, kind, owner)
+        for count in overlay_counts.values():
+            for _ in range(count):
+                _bump_revision(db, kind, owner)
         return ids
