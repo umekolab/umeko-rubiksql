@@ -4,6 +4,7 @@ import contextvars
 from datetime import datetime, timezone
 import json
 import threading
+import httpx
 import time
 
 from scope_admin import AdminError
@@ -171,6 +172,8 @@ class Journal:
         result = job.get("result")
         if status == "done" and result is None:
             return
+        if status in ("incomplete", "paused"):
+            status = "failed"
         if status not in ("done", "cancelled", "failed", "suspended"):
             return
         if self.snap["status"] != "running" and not self.snap["auxiliary_pending"]:
@@ -205,11 +208,17 @@ class Journal:
             while not self.b.closing.wait(.25):
                 if self.b._session_id() in getattr(self.b, "deleting_sessions", set()):
                     return
-                job = self.b.api("/runs/" + self.rid)
-                self.observe(job)
+                try:
+                    job = self.b.api("/runs/" + self.rid)
+                    self.observe(job)
+                except (httpx.HTTPError, InterruptedError):
+                    if self.b.closing.is_set():
+                        return
+                    self.observe({"status": "failed", "error": "无法读取后续结果"})
                 if not self.snap["auxiliary_pending"]:
                     updated = dict(output, **self.snap)
-                    updated["status"] = "ok"
+                    updated["status"] = ("ok" if self.snap["status"] == "done"
+                                         else self.snap["status"])
                     updated["csv"] = self.snap["export"]["csv_path"]
                     self.b._record_history(self.snap["question"], row, updated, replace=True)
                     return

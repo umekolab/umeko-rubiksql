@@ -726,7 +726,7 @@ class QueryMixin:
     def run_question(self, question, row, run_id, export_dir=None, call=None, *, mode=None,
                      document_bindings=None, run_rules=None, session_key=None,
                      selected_rows=None, run_descriptions=None):
-        from rubik import CLARIFY_ERROR, export_filename, checked_path
+        from rubik import CLARIFY_ERROR
         started = time.perf_counter()
         if call:
             call.update(self)
@@ -841,21 +841,29 @@ class QueryMixin:
             self.pending[rid] = time.monotonic() + 600
             self.persist()
         root = "/runs/" + rid
-        if call:
-            call.update(self, run=root)
         try:
+            if call:
+                call.update(self, run=root)
             token = observer.set(journal)
             try:
                 run = self.wait(root, ("done", "suspended", "cancelled"))
                 journal.observe(run)
             finally:
                 observer.reset(token)
+        except InterruptedError:
+            journal.observe({"status": "cancelled"})
+            raise
         except RuntimeError as exc:
             if "cancel" in str(exc).lower() or bool(getattr(call, "cancelled", False)):
+                journal.observe({"status": "cancelled"})
                 return dict(data=row.get("name"), source=row.get("source") or sid,
                             run_id=rid, source_id=row.get("source_id") or sid,
                             scope=row.get("scope", "session"), scope_id=row.get("scope_id"),
                             status="cancelled", duration_ms=int((time.perf_counter() - started) * 1000))
+            journal.observe({"status": "failed", "error": "查询失败"})
+            raise
+        except Exception:
+            journal.observe({"status": "failed", "error": "无法读取查询结果"})
             raise
         duration = int((time.perf_counter() - started) * 1000)
         output = dict(data=row.get("name"), source=row.get("source") or sid, run_id=rid,

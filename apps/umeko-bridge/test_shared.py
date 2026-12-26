@@ -310,7 +310,8 @@ class SharedTests(unittest.TestCase):
             await self.eof(other)
             fake.delay=5
             fake.wording.clear()
-            await self.ask(b,'one')
+            early = await self.call(b, 'ask', question='case-one 订单金额', delivery='progressive')
+            self.assertTrue(early['auxiliary_pending'])
             self.assertTrue(await asyncio.to_thread(fake.wording.wait,3))
             await asyncio.sleep(3.5)
             self.assertTrue(all(p.is_running() for p in group))

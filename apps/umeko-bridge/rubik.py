@@ -1565,6 +1565,7 @@ if __name__ == '__main__':
         # the worker is exposed as a small explicit subcommand.  Keep the
         # argument parser and output contract in the engine module itself.
         from rubik_engine.runs.number_provenance_worker import main
+        del sys.argv[1]  # argparse expects only the worker's options.
         main()
     else:
         from shared import main
