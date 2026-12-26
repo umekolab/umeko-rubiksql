@@ -24,7 +24,8 @@ a = Analysis([str(root / "rubik.py")], pathex=[str(src), str(root)],
              hiddenimports=sorted(set(hidden + ["shared","psutil","contract","relay","socksio","cryptography.fernet","ingest","embed","mcp.client.streamable_http",
                 "mcp.server.streamable_http","uvicorn.lifespan.on","uvicorn.protocols.http.h11_impl",
                 "slim_stdio","scope_admin","scope_query","knowledge_store","doc_admin",
-                "description_admin","knowledge_preview","preview_commit"])), datas=datas, binaries=binaries)
+                "description_admin","knowledge_preview","preview_commit",
+                "rubik_engine.runs.number_provenance_worker"])), datas=datas, binaries=binaries)
 # Package hooks can collect distribution metadata even for excluded imports.
 excluded_distributions = {name.lower() for name in a.excludes} | {
     "pillow", "puresasl", "_tcl_data", "_tk_data"

@@ -27,6 +27,17 @@ MAX_CACHE_BYTES = 2 * 1024 * 1024
 log = logging.getLogger(__name__)
 
 
+def worker_command(executable: str | None = None, *, frozen: bool | None = None) -> list[str]:
+    """Return the child command usable in source and PyInstaller builds."""
+    executable = executable or sys.executable
+    frozen = getattr(sys, "frozen", False) if frozen is None else frozen
+    if frozen:
+        return [executable, "number-provenance"]
+    # Use -c instead of -m because the release build may compile this module
+    # as an extension where runpy cannot obtain a code object.
+    return [executable, "-c", WORKER_LAUNCH]
+
+
 def completed_identity(db, run_id: str) -> dict:
     row = db.one("SELECT id,status,created_at,finished_at FROM runs WHERE id=?", (run_id,))
     if row is None:
@@ -102,12 +113,16 @@ class NumberProvenanceWorkers:
             source_root = str(Path(__file__).resolve().parents[2])
             env["PYTHONPATH"] = source_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
             options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+            # A frozen PyInstaller executable does not implement Python's
+            # ``-c`` switch.  Route it through rubik.py's explicit
+            # ``number-provenance`` subcommand, while source mode keeps the
+            # import-based launcher so this worker also works from a wheel.
+            command = worker_command()
             launching = asyncio.create_task(asyncio.create_subprocess_exec(
-                # 用 -c 导入后调用入口，不用 -m：发布版把本模块编译成扩展，runpy 拿不到代码对象（No code object available）
-                sys.executable, "-c", WORKER_LAUNCH,
+                *command,
                 "--database", str(self.db.path.resolve()), "--data-dir", str(self.data_dir.resolve()),
                 "--run-id=" + run_id, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                env=env, **options))
+                stdin=asyncio.subprocess.DEVNULL, env=env, **options))
             process = None
             try:
                 process = await asyncio.shield(launching)
