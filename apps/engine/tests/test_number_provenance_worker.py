@@ -13,4 +13,3 @@ class NumberProvenanceWorkerCommandTests(unittest.TestCase):
 
     def test_frozen_mode_uses_explicit_rubik_subcommand(self):
         self.assertEqual(worker_command("rubik.exe", frozen=True), ["rubik.exe", "number-provenance"])
-

@@ -83,4 +83,3 @@ class ManagedSqliteSnapshot(BridgeCase):
             self.bridge.admin_source('global', 'global', None, 'add', {'path': str(empty)}, None, False)
         self.assertEqual(no_rows.exception.payload['error'], 'empty_sqlite')
         self.assertFalse((self.home / 'snapshots').exists())
-

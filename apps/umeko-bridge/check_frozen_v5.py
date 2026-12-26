@@ -10,7 +10,9 @@ Usage::
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import secrets
+import shutil
 import json
 import os
 from pathlib import Path
@@ -70,7 +72,7 @@ def run(exe: Path, weights: Path):
     try:
         with fake_chat() as (chat_url, fake):
             home = root / "home"
-            admin = "v5-admin-token-local"
+            admin = secrets.token_urlsafe(32)
             env = v4._env(root, home, weights, chat_url, "offline")
             daemon = subprocess.Popen(
                 [str(exe), "daemon", "--host-managed", str(home)],
@@ -96,7 +98,7 @@ def run(exe: Path, weights: Path):
                     raise RuntimeError(f"frozen capabilities mismatch: {capabilities}")
 
                 sid = "a" * 12
-                token = "v5-session-token-local-0123456789"
+                token = secrets.token_urlsafe(32)
                 v4._admin(api, "POST", "/admin/sessions", session_id=sid, token=token,
                           read_scopes=[{"kind": "global", "id": "global"}])
                 csv_path = root / "orders.csv"
@@ -111,16 +113,18 @@ def run(exe: Path, weights: Path):
                 fake.source_ids = [engine_id]
                 fake.sql_by_source = {engine_id: 'SELECT SUM(amount) AS total FROM "orders"'}
 
+                fake.answer = "The total amount of all orders in this table is 110."
                 child_env = v4._env(root, home, weights, chat_url, "offline", token)
                 with v4._stdio(exe, child_env) as pipe:
-                    v4._call(pipe, 3, "add_data_file", {"path": str(csv_path)})
-                    v4._poll_ready(pipe, csv_path, 4)
+                    pipe.progress_messages = []
                     answer = v4._call(pipe, 5, "ask", {
                         "question": "订单金额总共是多少？",
                         "source": source_id,
                         "delivery": "progressive",
                         "request_id": "frozen-v5-request",
                     })
+                    if "正在执行 SQL 查询" not in pipe.progress_messages:
+                        raise RuntimeError(f"missing MCP SQL progress: {pipe.progress_messages}")
                 rid = answer.get("run_id")
                 if not rid:
                     raise RuntimeError(f"v5 ask had no run_id: {answer}")
@@ -141,7 +145,7 @@ def run(exe: Path, weights: Path):
                 event_types = {line.removeprefix("event: ").strip()
                                for line in events_response.text.splitlines()
                                if line.startswith("event:")}
-                if not {"run.started", "stage.changed"} <= event_types:
+                if not {"run.started", "stage.changed", "answer.ready", "answer.updated"} <= event_types:
                     raise RuntimeError(f"frozen v5 event stream missing lifecycle events: {event_types}")
                 if snapshot.get("status") == "done" and not ({"answer.ready", "answer.updated"} & event_types):
                     raise RuntimeError(f"frozen v5 event stream missing answer event: {event_types}")
@@ -150,8 +154,12 @@ def run(exe: Path, weights: Path):
                 if not isinstance(public_provenance, dict):
                     raise RuntimeError(f"public number provenance response invalid: {public_provenance}")
                 frame_id = snapshot.get("main_frame_id") or ((answer.get("sql_frames") or [{}])[0].get("frame_id"))
+                if not frame_id:
+                    raise RuntimeError(f"missing SQL frame: {answer}")
                 if frame_id:
                     preview = v4._admin(api, "GET", f"/admin/sessions/{sid}/runs/{rid}/frames/{frame_id}")
+                    if preview.get("rows") != [["110"]]:
+                        raise RuntimeError(f"incorrect sum: {preview}")
                     if preview.get("frame_id") != frame_id or "payload_limit_reached" not in preview:
                         raise RuntimeError(f"frame preview mismatch: {preview}")
                     export = v4._admin(api, "POST", f"/admin/sessions/{sid}/runs/{rid}/frames/{frame_id}/export")
@@ -171,12 +179,27 @@ def run(exe: Path, weights: Path):
                 library = v4._admin(api, "GET", f"/admin/sessions/{sid}/library")
                 if not library.get("synonyms") or not library.get("examples"):
                     raise RuntimeError(f"knowledge overlays missing from library: {library}")
+                fake.overlay = True
+                fake.clarify = True
+                with v4._stdio(exe, child_env) as pipe:
+                    prompt = v4._call(pipe, 6, "ask", {"question": "按哪种日期统计？", "source": source_id})
+                context = json.dumps(fake.calls, ensure_ascii=False)
+                if "active_run_synonyms" not in context or "订单总额" not in context:
+                    raise RuntimeError("missing frozen terminology or verified example")
+                card = prompt["clarification"]
+                if not card["evidence_preview"] or card["options"][0]["id"] != "opt_1":
+                    raise RuntimeError(f"missing clarification evidence: {card}")
+                fake.clarify = False
+                resumed = v4._admin(api, "POST", f"/admin/sessions/{sid}/runs/{prompt['run_id']}/resume",
+                                    choice=card["options"][0]["title"])
+                if not resumed.get("main_frame_id"):
+                    raise RuntimeError(f"resume failed: {resumed}")
                 v4._admin(api, "DELETE", f"/admin/sessions/{sid}/synonyms/{synonym['id']}")
                 v4._admin(api, "DELETE", f"/admin/sessions/{sid}/examples/{example['id']}")
 
                 # The source file is retained after managed snapshot removal.
                 original_db = root / "original.sqlite"
-                with sqlite3.connect(original_db) as db:
+                with closing(sqlite3.connect(original_db)) as db:
                     db.execute("CREATE TABLE orders(id INTEGER PRIMARY KEY, amount REAL)")
                     db.execute("INSERT INTO orders(amount) VALUES (99.5)")
                     db.commit()
@@ -196,7 +219,7 @@ def run(exe: Path, weights: Path):
                 database = home / "data" / "engine.db"
                 result = subprocess.run(
                     [str(exe), "number-provenance", "--database", str(database),
-                     "--data-dir", str(home / "data"), "--run-id", rid],
+                     "--data-dir", str(home / "data"), "--run-id=" + rid],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL, env=env, creationflags=CREATE_NO_WINDOW,
                     timeout=180, check=True,
@@ -216,7 +239,7 @@ def run(exe: Path, weights: Path):
             except subprocess.TimeoutExpired:
                 daemon.kill()
                 daemon.wait(timeout=15)
-        v4.remove_tree(root)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":

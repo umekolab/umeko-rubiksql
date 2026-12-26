@@ -160,7 +160,7 @@ asyncio.run(main())"""
     def test_port_and_version(self):
         with relay.bind() as occupied, relay.bind(occupied.getsockname()[1]) as free:
             self.assertNotEqual(occupied.getsockname(),free.getsockname())
-        newer=dict(shared.identity(),version='0.5.0')
+        newer=dict(shared.identity(),version='0.6.0')
         self.assertTrue(shared.compatible(newer,shared.identity()))
         for field in ('model','weights','hb_root'):
             self.assertFalse(shared.compatible(newer,dict(shared.identity(),**{field:'other'})))
@@ -177,7 +177,7 @@ asyncio.run(main())"""
         old=shared.identity()
         root=rubik.resolve_homes().hb_root
         self.assertEqual(old.get('hb_root'),str(root))
-        newer=dict(old,version='0.5.0',hb_home=str(root/'v2'))
+        newer=dict(old,version='0.6.0',hb_home=str(root/'v2'))
         self.assertTrue(shared.compatible(newer,old))
         self.assertFalse(shared.compatible(old,newer))
         self.assertFalse(shared.compatible(dict(old,hb_home=newer['hb_home']),old))

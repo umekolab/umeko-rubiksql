@@ -32,6 +32,12 @@ class _Scope:
 
 
 class RunKnowledgeOverlayTests(unittest.TestCase):
+    def test_examples_require_explicit_user_confirmation(self):
+        sample = dict(id="e1", question="count", sql="select count(*) from orders",
+                      referenced_tables=["orders"])
+        for unconfirmed in (sample, dict(sample, verified_by_user=False), dict(sample, verified_by_user="false")):
+            self.assertEqual(RunService._bounded_examples([unconfirmed]), [])
+
     def test_filter_rejects_denied_and_unbounded_examples(self):
         scope = _Scope()
         synonyms, examples = RunService._filter_run_knowledge(

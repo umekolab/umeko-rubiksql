@@ -35,7 +35,7 @@ import test_wave_documents as documents
 
 PACK = Path(os.environ.get(
     "UMEKO_V5_REAL_PACK",
-    r"C:\DSRuns\umeko-database\real-csv-pack\pack",
+    Path(__file__).resolve().parents[4] / "umeko-database" / "real-csv-pack" / "pack",
 ))
 
 REAL_FILES = {
@@ -55,26 +55,15 @@ def available_real_files() -> dict[str, Path]:
     return {name: path for name, path in REAL_FILES.items() if path.is_file()}
 
 
-def csv_row_count(path: Path) -> int:
-    with path.open("r", encoding="utf-8-sig", newline="") as stream:
-        rows = csv.reader(stream)
-        next(rows, None)
-        return sum(1 for row in rows if any(value.strip() for value in row))
-
-
 def independent_sqlite_count(path: Path) -> tuple[str, int]:
-    """Build a throw-away SQLite copy and return its only table and count."""
-    from ingest import convert
-
-    with tempfile.TemporaryDirectory(prefix="umeko-v5-groundtruth-") as folder:
-        target = Path(folder) / "groundtruth.sqlite"
-        tables = convert(path, target)
-        if len(tables) != 1:
-            raise AssertionError(f"expected one CSV table for {path.name}: {tables}")
-        table = tables[0]
-        with closing(sqlite3.connect(target)) as db:
-            count = db.execute(f'SELECT COUNT(*) FROM "{table.replace(chr(34), chr(34) * 2)}"').fetchone()[0]
-        return table, int(count)
+    """Load CSV records independently of the production importer for COUNT(*)."""
+    with path.open("r", encoding="utf-8-sig", newline="") as stream, closing(sqlite3.connect(":memory:")) as db:
+        rows = csv.reader(stream)
+        next(rows)
+        db.execute("CREATE TABLE reference_rows(record TEXT)")
+        db.executemany("INSERT INTO reference_rows VALUES (?)",
+                       ((json.dumps(row),) for row in rows if any(cell.strip() for cell in row)))
+        return path.stem, db.execute("SELECT COUNT(*) FROM reference_rows").fetchone()[0]
 
 
 class V5LoopbackChat(BaseHTTPRequestHandler):
@@ -93,45 +82,49 @@ class V5LoopbackChat(BaseHTTPRequestHandler):
         names = {tool.get("function", {}).get("name") for tool in tools}
         calls: list[dict] = []
 
+        server = self.server
+        ids = server.source_ids
+        sql = server.sql_by_source
+        text = getattr(server, "answer", "The query returned the requested result.")
         if "ping" in names:
             calls = [{"name": "ping", "args": {"ok": True}}]
-        elif getattr(self.server, "clarify", False) and "ask_user" in names and "ask_user" not in called:
+        elif "submit_number_check" in names:
+            checks = []
+            if "21600" in text:
+                start = text.index("21600")
+                checks.append(dict(shown="21600", start=start, end=start+5, verdict="correct",
+                                   explanation="10800 times two", expressions=["10800*2"]))
+            calls = [{"name": "submit_number_check", "args": {
+                "answer_markdown": text, "checks": checks, "changes": []}}]
+        elif "finish" not in names:
+            # Wordsmith and auxiliary prompts use a plain text response.
+            time.sleep(.4)
+        elif getattr(server, "overlay", False) and "get_examples" not in called:
+            calls = [{"name": "get_examples", "args": {"db_id": ids[0], "question": "订单行数", "top_k": 1}}]
+        elif "run_sql" not in called:
+            calls = [{"name": "run_sql", "args": {"db_id": i, "sql": sql[i]}} for i in ids]
+        elif server.clarify and "ask_user" not in called:
             calls = [{"name": "ask_user", "args": {
-                "question": "请选择统计口径", "why_it_matters": "不同日期口径会产生不同结果",
-                "options": [
-                    {"title": "订单日期", "description": "按订单日期统计"},
-                    {"title": "发货日期", "description": "按发货日期统计"},
-                ],
-            }}]
-        elif "run_sql" in names and "run_sql" not in called:
-            schema = next((tool.get("function", {}).get("parameters", {})
-                           for tool in tools if tool.get("function", {}).get("name") == "run_sql"), {})
-            ids = list(schema.get("properties", {}).get("db_id", {}).get("enum", []))
-            ids = ids or list(getattr(self.server, "source_ids", []))
-            # One run may contain the five Northwind sources.  Keep one SQL
-            # call per permitted source so the engine produces one frame per
-            # source and can exercise the multi-source contract.
-            for source_id in ids:
-                sql = getattr(self.server, "sql_by_source", {}).get(source_id)
-                if sql:
-                    calls.append({"name": "run_sql", "args": {"db_id": source_id, "sql": sql}})
-            if not calls:
-                calls = [{"name": "run_sql", "args": {"db_id": ids[0] if ids else "", "sql": "SELECT 1 AS value"}}]
+                "question": "请选择统计口径", "why_it_matters": "日期列不同",
+                "evidence_frame_id": "f01",
+                "options": [{"title": "订单日期", "description": "按订单日期统计"},
+                            {"title": "发货日期", "description": "按发货日期统计"}]}}]
+        elif "submit_final_sql" not in called:
+            calls = [{"name": "submit_final_sql", "args": {"db_id": ids[0], "sql": sql[ids[0]]}}]
         else:
             calls = [{"name": "finish", "args": {
-                "answer_markdown": "回环服务器已完成真实 SQLite 查询。",
-                "followups": ["请继续按地区拆分结果"],
-                "chart": {"kind": "bar", "x": "table", "y": "row_count"},
-            }}]
-
+                "answer_markdown": text, "followups": ["按地区分别统计有多少笔订单？"],
+                "chart": {"kind": "table"}}}]
         tool_calls = [{
             "index": index,
-            "id": f"v5_call_{index}",
+            "id": f"v5_call_{len(called)}_{index}",
             "type": "function",
             "function": {"name": item["name"],
                          "arguments": json.dumps(item["args"], ensure_ascii=False)},
         } for index, item in enumerate(calls)]
         payloads = [({"role": "assistant", "tool_calls": tool_calls}, None), ({}, "tool_calls")]
+        if not calls:
+            payloads = [({"role": "assistant", "content": text}, None), ({}, "stop")]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -148,12 +141,16 @@ class RealPackContractTests(unittest.TestCase):
 
     def test_real_pack_contains_the_five_required_datasets(self):
         files = available_real_files()
-        required = {"superstore", "categories", "china_banks", "world_co2", "netflix"}
-        self.assertTrue(required <= files.keys(), sorted(files))
-        for name in required:
-            table, sqlite_count = independent_sqlite_count(files[name])
-            self.assertTrue(table)
-            self.assertEqual(sqlite_count, csv_row_count(files[name]), name)
+        from ingest import convert
+        self.assertEqual(files.keys(), REAL_FILES.keys())
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, path in files.items():
+                table, count = independent_sqlite_count(path)
+                target = Path(tmp) / (name + ".sqlite")
+                self.assertEqual(convert(path, target), [table])
+                with closing(sqlite3.connect(target)) as db:
+                    self.assertEqual(db.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0], count)
+                print(f"ground truth {name}={count}")
 
     def test_real_generated_sqlite_snapshot_has_expected_rows(self):
         with tempfile.TemporaryDirectory(prefix="umeko-v5-snapshot-") as folder:
@@ -218,7 +215,7 @@ class RealCSVStress(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((row or {}).get("state"), "ready", row)
         engine_id = row.get("engine_id")
         self.assertTrue(engine_id, row)
-        self.fake.source_ids.append(engine_id)
+        self.fake.source_ids = [engine_id]
         self.fake.sql_by_source[engine_id] = f'SELECT COUNT(*) AS row_count FROM "{table}"'
         return source_id, engine_id
 
@@ -234,6 +231,7 @@ class RealCSVStress(unittest.IsolatedAsyncioTestCase):
         for name, path in selected.items():
             table, expected = independent_sqlite_count(path)
             sid, _ = await self._import(path, table)
+            self.fake.answer = f"The exact number of records in this dataset is {expected}."
             logical.append((sid, expected))
             answer = await self.service.perform(self.settings, "ask",
                 {"question": f"统计 {name} 的行数", "sources": [sid],
@@ -256,11 +254,14 @@ class RealCSVStress(unittest.IsolatedAsyncioTestCase):
 
         # Northwind is intentionally imported as separate logical sources and
         # asked in one run to exercise the multi-table source policy.
-        northwind = []
+        northwind, counts = [], {}
         for name in ("categories", "customers", "order_details", "orders", "products"):
-            table, _ = independent_sqlite_count(files[name])
-            sid, _ = await self._import(files[name], table)
+            table, expected = independent_sqlite_count(files[name])
+            sid, eid = await self._import(files[name], table)
+            counts[eid] = expected
             northwind.append(sid)
+        self.fake.source_ids = list(counts)
+        self.fake.answer = "The five tables are shown separately."
         answer = await self.service.perform(self.settings, "ask",
             {"question": "统计 Northwind 五张表", "sources": northwind,
              "delivery": "progressive", "request_id": "v5-northwind"},
@@ -268,11 +269,17 @@ class RealCSVStress(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(answer.get("status"), "error", answer)
         self.assertEqual(set(answer.get("source_ids", [])), set(northwind), answer)
         self.assertGreaterEqual(len(answer.get("sql_frames", [])), 5, answer)
+        actual = {}
+        for frame in answer["sql_frames"]:
+            page = await self.http("GET", f"/admin/sessions/{documents.SID}/runs/{answer['run_id']}/frames/{frame['frame_id']}")
+            actual[frame["engine_id"]] = int(page["rows"][0][0])
+        self.assertEqual(actual, counts)
 
     async def test_progressive_clarification_and_v5_admin_reads(self):
         files = available_real_files()
         table, _ = independent_sqlite_count(files["superstore"])
         sid, _ = await self._import(files["superstore"], table)
+        self.fake.answer = "The order count doubled would be 21600."
         self.fake.clarify = True
         suspended = await self.service.perform(self.settings, "ask",
             {"question": "需要选择日期口径", "sources": [sid],
@@ -289,6 +296,7 @@ class RealCSVStress(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(item.get("id", "").startswith("opt_")
                             for item in clarification["options"]))
         self.assertTrue(clarification.get("allow_custom"))
+        self.assertEqual(clarification["evidence_preview"]["rows"], [["10800"]])
         active = await self.http("GET", f"/admin/sessions/{documents.SID}/runs/active")
         self.assertTrue(any(row.get("run_id") == rid for row in active.get("runs", active if isinstance(active, list) else [])))
         events = await self.client.get(f"/admin/sessions/{documents.SID}/runs/{rid}/events?after=0")
@@ -321,6 +329,19 @@ class RealCSVStress(unittest.IsolatedAsyncioTestCase):
                              "row_limit_reached", "payload_limit_reached"} <= body.keys(), body)
             if body.get("rows") and body["rows"][0]:
                 self.assertIsInstance(body["rows"][0][0], (str, type(None)))
+        events = await self.client.get(f"/admin/sessions/{documents.SID}/runs/{final_rid}/events")
+        stream = [json.loads(line[6:]) for line in events.text.splitlines() if line.startswith("data: ")]
+        stages = [e["payload"]["stage"] for e in stream if e["type"] == "stage.changed"]
+        self.assertIn("executing_sql", stages)
+        answers = [e for e in stream if e["type"].startswith("answer.")]
+        self.assertEqual([e["type"] for e in answers], ["answer.ready", "answer.updated"])
+        initial, final = (e["payload"] for e in answers)
+        self.assertLess(initial["revision"], final["revision"])
+        self.assertTrue(initial["auxiliary_pending"])
+        self.assertFalse(final["auxiliary_pending"])
+        self.assertTrue(final["followups"])
+        self.assertEqual(final["chart"]["kind"], "table")
+        self.assertIsNotNone(final["number_check"], final)
         self.assertIn("number_check", resumed)
         self.assertIn("warnings", resumed)
         self.assertIn("main_frame_id", resumed)
@@ -330,7 +351,7 @@ class RealCSVStress(unittest.IsolatedAsyncioTestCase):
                                  column_name="", synonym="订单", canonical="orders")
         self.assertTrue(synonym.get("id"), synonym)
         example = await self.http("POST", f"/admin/sessions/{documents.SID}/examples",
-                                 logical_source_id=sid, question="订单行数", sql=f'SELECT COUNT(*) FROM "{table}"',
+                                 logical_source_id=sid, question="知识样例唯一标记", sql=f'SELECT COUNT(*) FROM "{table}"',
                                  referenced_tables=[table], notes="v5 real-data", verified_by_user=True)
         self.assertTrue(example.get("id"), example)
         library = await self.http("GET", f"/admin/sessions/{documents.SID}/library")
@@ -341,6 +362,7 @@ class RealCSVStress(unittest.IsolatedAsyncioTestCase):
             logical_source_id="src_" + "f" * 16, question="不可见问题",
             sql="SELECT hidden_overlay_value", referenced_tables=["denied_table"],
             verified_by_user=True)
+        self.fake.overlay = True
         before = len(self.fake.calls)
         overlay_answer = await self.service.perform(self.settings, "ask",
             {"question": "再次统计订单行数", "sources": [sid]},
@@ -348,19 +370,26 @@ class RealCSVStress(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(overlay_answer.get("status"), "error", overlay_answer)
         context = json.dumps(self.fake.calls[before:], ensure_ascii=False)
         self.assertIn("SELECT COUNT", context.upper())
-        self.assertIn("订单", context)
+        self.assertIn("active_run_synonyms", context)
+        self.assertIn("知识样例唯一标记", context)
+        self.assertTrue(overlay_answer.get("csv"), overlay_answer)
+        self.assertFalse(overlay_answer["auxiliary_pending"])
         self.assertNotIn("hidden_overlay_value", context)
         await self.http("DELETE", f"/admin/sessions/{documents.SID}/synonyms/{synonym['id']}")
         await self.http("DELETE", f"/admin/sessions/{documents.SID}/examples/{example['id']}")
         await self.http("DELETE", f"/admin/sessions/{documents.SID}/examples/{hidden_example['id']}")
-        diagnosis = await self.http("GET", f"/admin/sessions/{documents.SID}/runs/{rid}/diagnosis")
+        before = len(self.fake.calls)
+        diagnosis = await self.http("GET", f"/admin/sessions/{documents.SID}/runs/{final_rid}/diagnosis")
         self.assertIsInstance(diagnosis, dict)
+        self.assertEqual(len(self.fake.calls), before)
 
     async def test_sqlite_snapshot_is_managed_and_original_survives_purge(self):
         with tempfile.TemporaryDirectory(prefix="umeko-v5-real-sqlite-") as folder:
             original_path = Path(folder) / "real.sqlite3"
-            with sqlite3.connect(original_path) as db:
+            with closing(sqlite3.connect(original_path)) as db:
                 db.execute("CREATE TABLE orders(id INTEGER PRIMARY KEY, amount REAL)")
+                db.execute("CREATE TABLE private_costs(cost INTEGER)")
+                db.execute("INSERT INTO private_costs VALUES (123)")
                 db.executemany("INSERT INTO orders(amount) VALUES (?)", [(10.5,), (20.25,)])
                 db.commit()
             original_bytes = original_path.read_bytes()
@@ -378,17 +407,41 @@ class RealCSVStress(unittest.IsolatedAsyncioTestCase):
                     break
                 await asyncio.sleep(.25)
             self.assertEqual((row or {}).get("state"), "ready", row)
-            self.assertNotEqual(row.get("path"), str(original_path))
-            engine_id = row.get("engine_id")
-            self.fake.source_ids = [engine_id]
-            self.fake.sql_by_source = {engine_id: 'SELECT SUM(amount) AS total FROM "orders"'}
-            answer = await self.service.perform(self.settings, "ask",
-                {"question": "SQLite 订单总额", "sources": [source_id]},
-                asyncio.Event(), documents.SID)
-            self.assertNotEqual(answer.get("status"), "error", answer)
-            frame = (answer.get("sql_frames") or [{}])[0]
-            frame_data = self.service.bridge.api(f"/runs/{answer['run_id']}/frames/{frame['frame_id']}")
-            self.assertAlmostEqual(float((frame_data.get("rows") or [[None]])[0][0]), 30.75, places=6)
+            eid = row["engine_id"]
+            self.fake.source_ids = [eid]
+            self.fake.sql_by_source[eid] = "SELECT SUM(amount) AS total FROM orders"
+            with closing(sqlite3.connect(original_path.as_uri()+"?mode=ro", uri=True)) as db:
+                expected = db.execute(self.fake.sql_by_source[eid]).fetchone()[0]
+            self.fake.answer = f"The total order amount is {expected}."
+            result = await self.service.perform(self.settings, "ask",
+                dict(question="订单合计", source=source_id), asyncio.Event(), documents.SID)
+            self.assertTrue(result.get("csv"), result)
+            with open(result["csv"], encoding="utf-8-sig", newline="") as stream:
+                self.assertEqual(float(list(csv.reader(stream))[1][0]), expected)
+            bridge = self.service.bridge
+            session = bridge.state["sessions"][documents.SID]
+            self.fake.overlay = True
+            before = len(self.fake.calls)
+            common = dict(source_id=eid, revision=1, verified_by_user=True)
+            payload = dict(project_id=session["project_id"], source_ids=[eid],
+                           chat_model_id=session["runs"][result["run_id"]]["chat_model_id"],
+                           question="统计订单金额", table_policy={eid: dict(mode="listed", allow=["orders"])},
+                           run_synonyms=[
+                               dict(common, id="hidden", table_name="private_costs", synonym="forbidden_term", canonical="cost"),
+                               dict(common, id="visible", table_name="orders", synonym="public_term", canonical="amount")],
+                           run_examples=[
+                               dict(common, id="bad", question="forbidden_example", sql="SELECT * FROM private_costs",
+                                    referenced_tables=["orders", "private_costs"]),
+                               dict(common, id="good", question="public_example", sql="SELECT SUM(amount) FROM orders",
+                                    referenced_tables=["orders"])])
+            job = await asyncio.to_thread(bridge.api, "/runs", payload)
+            completed = await asyncio.to_thread(bridge.wait, "/runs/" + job["run_id"], ("done",))
+            self.assertEqual(completed["status"], "done")
+            prompt = json.dumps(self.fake.calls[before:], ensure_ascii=False)
+            self.assertIn("public_term", prompt)
+            self.assertIn("public_example", prompt)
+            self.assertNotIn("forbidden_term", prompt)
+            self.assertNotIn("forbidden_example", prompt)
             await self.http("DELETE", f"/admin/sessions/{documents.SID}/sources/{source_id}")
             self.assertTrue(original_path.is_file())
             self.assertEqual(original_path.read_bytes(), original_bytes)

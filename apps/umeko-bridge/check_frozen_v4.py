@@ -208,6 +208,8 @@ def _rpc(proc: subprocess.Popen, packet: dict, timeout: float = 180.0) -> dict:
             value = json.loads(line.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             continue
+        if value.get("method") == "notifications/progress" and hasattr(proc, "progress_messages"):
+            proc.progress_messages.append(value["params"].get("message"))
         if ident is None or value.get("id") == ident:
             if value.get("error"):
                 raise RuntimeError(f"MCP error: {value['error']}")
@@ -249,7 +251,8 @@ def _stdio(exe: Path, env: dict[str, str]):
 
 def _call(proc: subprocess.Popen, ident: int, name: str, arguments: dict) -> dict:
     result = _rpc(proc, {"jsonrpc": "2.0", "id": ident, "method": "tools/call",
-                         "params": {"name": name, "arguments": arguments}})
+                         "params": {"name": name, "arguments": arguments,
+                                  **({"_meta": {"progressToken": ident}} if hasattr(proc, "progress_messages") else {})}})
     value = result.get("result", {})
     structured = value.get("structuredContent")
     if isinstance(structured, dict):
