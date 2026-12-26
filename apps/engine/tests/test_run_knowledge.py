@@ -32,6 +32,23 @@ class _Scope:
 
 
 class RunKnowledgeOverlayTests(unittest.TestCase):
+    def test_resume_rejects_removing_last_overlay(self):
+        import json
+        from unittest.mock import Mock
+        from rubik_engine.errors import Conflict
+        service = object.__new__(RunService)
+        service.db = Mock()
+        service.models = Mock()
+        empty = dict(run_synonyms=[], run_examples=[], synonym_revisions={}, example_revisions={})
+        for key in empty:
+            with self.subTest(key=key):
+                stored = {"id": 1} if key.endswith("revisions") else [{"id": "old"}]
+                service.db.one.return_value = dict(status="suspended", transcript_json="[]",
+                    clarification_json="{}", chat_model_id="local", scope_json=json.dumps({key: stored}))
+                with self.assertRaises(Conflict) as error:
+                    service._resume(dict(resume_run_id="parent", answer={"text": "yes"}, **empty))
+                self.assertEqual(error.exception.code, "snapshot_changed")
+
     def test_examples_require_explicit_user_confirmation(self):
         sample = dict(id="e1", question="count", sql="select count(*) from orders",
                       referenced_tables=["orders"])

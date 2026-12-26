@@ -1080,7 +1080,8 @@ class Bridge(AdminMixin, QueryMixin):
             if old and not old.get('ready') and not old.get('error'):
                 return self.line(old)
             if old.get('db'):
-                self.state['retired'].append(dict(db=old['db'], engine_id=old.get('engine_id'), key=key))
+                self.state['retired'].append(dict(db=old['db'], engine_id=old.get('engine_id'),
+                                                  snapshot_path=old.get('snapshot_path'), key=key))
             row = dict(source=old.get('source'), name=file.name, path=str(file),
                        db=uuid4().hex+'.sqlite', progress_pct=0,
                        chat_model_id=self.active_chat_model_id(),
@@ -1176,7 +1177,7 @@ class Bridge(AdminMixin, QueryMixin):
                         _record_unmatched(self.root, sid, unmatched)
                     self.persist()
             if cancelled:
-                self._purge_version(dict(engine_id=sid, db=row['db']), True)
+                self._purge_version(dict(engine_id=sid, db=row['db'], snapshot_path=row.get('snapshot_path')), True)
         except Exception as exc:
             print('import failed',type(exc).__name__,file=sys.stderr)
             with self.mutex:

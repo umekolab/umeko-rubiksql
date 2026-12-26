@@ -665,6 +665,9 @@ def _validate_example(payload, current=None):
     for field in ("logical_source_id", "question", "sql"):
         if field in payload:
             value = payload[field]
+            if field == "logical_source_id" and value is None:
+                item[field] = None
+                continue
             if not isinstance(value, str) or (field != "logical_source_id" and not value.strip()):
                 raise ValueError("invalid " + field)
             item[field] = value

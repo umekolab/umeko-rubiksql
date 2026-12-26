@@ -29,6 +29,12 @@ class KnowledgeOverlayStoreTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_example_accepts_explicit_null_source(self):
+        item = create_example(self.root, "session", "sid", dict(
+            logical_source_id=None, verified_by_user=True, question="count",
+            referenced_tables=["orders"], sql="select count(*) from orders"))
+        self.assertIsNone(item["logical_source_id"])
+
     def test_synonym_crud_and_optimistic_revision(self):
         item = create_synonym(self.root, "session", "sid", {
             "logical_source_id": "orders",

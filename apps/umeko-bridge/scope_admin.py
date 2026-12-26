@@ -345,7 +345,16 @@ class AdminMixin:
             # SQLite input is copied into bridge-owned storage before it is
             # scheduled.  The user path remains display/duplicate metadata,
             # while all conversion and purge operations use snapshot_path.
-            snapshot = _copy_sqlite_snapshot(self.root, path)
+            # Only generated snapshot names are ours. Give a rebuild its own
+            # directory entry so retiring either version cannot remove the other.
+            if (path.parent == self.root.resolve() / "snapshots"
+                    and re.fullmatch(r"[0-9a-f]{32}\.sqlite", path.name)):
+                snapshot = path
+                if row and path == _managed_snapshot_path(self.root, row):
+                    snapshot = path.with_name(uuid4().hex + ".sqlite")
+                    snapshot.hardlink_to(path)
+            else:
+                snapshot = _copy_sqlite_snapshot(self.root, path)
             now = time.time()
             sid = source_id or _new_id()
             target = dict(source_id=sid, source=sid, engine_id=None, db=uuid4().hex+'.sqlite',

@@ -119,6 +119,15 @@ class PublicRunTests(BridgeCase):
         self.assertEqual(len(card["evidence_preview"]["rows"]), 10)
         self.route("run-1/resume", method="POST", body=dict(choice="订单日期"))
         self.assertEqual([body for path, body, _ in self.engine.calls if path == "/runs"][-1]["answer"], {"choice": "订单日期"})
+        body = [body for path, body, _ in self.engine.calls if path == "/runs"][-1]
+        for key in ("run_examples", "run_synonyms", "example_revisions", "synonym_revisions"):
+            self.assertEqual(body[key], {} if key.endswith("revisions") else [])
+        self.assertEqual(self.route("run-1")["status"], "resumed")
+        self.assertEqual([s["run_id"] for s in self.route("active")["runs"]], ["run-2"])
+        self.assertEqual(self.route("run-2")["question"], "q")
+        with self.assertRaises(AdminError) as conflict:
+            self.route("run-1/resume", method="POST", body=dict(choice="again"))
+        self.assertEqual((conflict.exception.status, conflict.exception.payload["error"]), (409, "not_suspended"))
         path = f"/admin/sessions/{SESSION_A}/synonyms"
         item, _ = self.service.admin_request(self.home, request(path, "POST"),
             dict(synonym="日期", canonical="date", table_name="orders", logical_source_id="orders"))
@@ -127,3 +136,70 @@ class PublicRunTests(BridgeCase):
                                        dict(revision=2, canonical="new"))
         self.assertEqual(error.exception.status, 409)
         self.assertEqual(self.bridge.ask("q", run_id="run-1")["error_code"], "snapshot_changed")
+
+    def test_cancel_suspended_and_replay_empty_event_id(self):
+        def api(path, *args):
+            if path == "/runs/run-1":
+                return dict(status="suspended", clarification=dict(options=[dict(title="orders")]))
+            if path.endswith("/cancel"):
+                return dict(status="cancelled")
+            return self.engine(path, *args)
+        self.bridge.api = api
+        self.bridge.ask("question")
+        before = self.route("run-1")
+        self.route("run-1/cancel", method="POST")
+        snap = self.route("run-1")
+        self.assertEqual((snap["status"], snap["clarification"]), ("cancelled", None))
+        self.assertEqual(self.route("active")["runs"], [snap])
+        for key in ("revision", "last_seq"):
+            self.assertEqual(snap[key], before[key] + 1)
+        async def replay():
+            req = request(f"/admin/sessions/{SESSION_A}/runs/run-1/events", headers={"Last-Event-ID": ""})
+            stream, _ = self.service.admin_request(self.home, req, {})
+            return [json.loads(line.split("data: ")[1]) async for line in stream.body_iterator]
+        events = asyncio.run(replay())
+        self.assertEqual((events[0]["seq"], events[-1]["type"]), (1, "run.cancelled"))
+
+    def test_follow_exhaustion_preserves_answer(self):
+        import httpx
+        from run_public import Journal
+        d = dict(mode="tables", sources=[])
+        journal = Journal(self.bridge, d, "r", "q", None, True, None)
+        journal.observe(dict(status="done", result=dict(answer_markdown="42", auxiliary_pending=True)))
+        finished = threading.Event()
+        self.bridge.api = Mock(side_effect=httpx.ReadError("offline"))
+        self.bridge._record_history = Mock(side_effect=lambda *a, **kw: finished.set())
+        journal.follow({}, {})
+        self.assertTrue(finished.wait(4))
+        self.assertEqual(self.bridge.api.call_count, 3)
+        self.assertEqual((journal.snap["status"], journal.snap["answer"], journal.snap["auxiliary_pending"]),
+                         ("done", "42", False))
+        self.assertNotIn("run.failed", [e["type"] for e in d["events"]])
+
+    def test_locked_event_db_does_not_block_terminal_result(self):
+        import sqlite3
+        from run_public import Journal
+        journal = Journal(self.bridge, dict(mode="tables", sources=[]), "r", "q", None, True, None)
+        db = self.home / "data" / "engine.db"
+        db.parent.mkdir(exist_ok=True)
+        db.touch()
+        with patch("sqlite3.connect", side_effect=sqlite3.OperationalError("busy")) as connect:
+            journal.observe(dict(last_seq=2, status="done", result=dict(answer_markdown="42")))
+        self.assertLess(connect.call_args.kwargs["timeout"], 1)
+        self.assertEqual((journal.cursor, journal.snap["answer"]), (0, "42"))
+
+    def test_retention_and_failed_export_persistence(self):
+        runs = self.a["runs"]
+        for i in range(102):
+            runs[str(i)] = {"snapshot": dict(status="suspended" if i == 0 else "done")}
+        self.bridge.ask("q")
+        self.assertEqual(len(runs), 100)
+        self.assertIn("0", runs)
+        self.assertNotIn("3", runs)
+        runs["run-1"]["snapshot"]["main_frame_id"] = "f"
+        with patch.object(self.bridge, "export_frame_file", side_effect=OSError), patch.object(
+                self.bridge, "persist", wraps=self.bridge.persist) as persist:
+            with self.assertRaises(OSError):
+                self.route("run-1/frames/f/export", method="POST")
+            persist.assert_called_once()
+        self.assertEqual(self.route("run-1")["export"]["status"], "failed")

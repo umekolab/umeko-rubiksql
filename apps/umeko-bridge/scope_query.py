@@ -594,6 +594,7 @@ class QueryMixin:
         row = sid = None
         rows = []
         pinned = []
+        descriptor = None
         resolved_bindings = document_bindings
         resolved_rules = run_rules
         resolved_descriptions = None
@@ -718,6 +719,8 @@ class QueryMixin:
             if len(rows) > 1:
                 output.setdefault("source_ids", [r.get("source_id") for r in rows])
         pending_journal = output.pop("_journal", None)
+        if run_id and not question and isinstance(descriptor, dict):
+            question = descriptor.get("snapshot", {}).get("question") or choice or ""
         self._record_history(question, row, output, call=call)
         if pending_journal:
             pending_journal.follow(row, output)
@@ -807,7 +810,7 @@ class QueryMixin:
                         session_key=session_key or self._session_id(), owner_key=owner_key,
                         rule_proposals=True)
         overlays = row.get("_overlays") or self._overlays(selected_rows)
-        body.update({k: v for k, v in overlays.items() if v})
+        body.update(overlays if run_id else {k: v for k, v in overlays.items() if v})
         try:
             rid = self.api("/runs", body)["run_id"]
         except Exception as exc:
@@ -834,10 +837,25 @@ class QueryMixin:
         from run_public import Journal, observer
         descriptor.update({k: overlays[k] for k in ("synonym_revisions", "example_revisions")})
         descriptor["chat_model_id"] = chat_model_id
+        runs = self.state.setdefault("runs", {})
+        parent = runs.get(run_id) if run_id else None
+        previous = parent.get("snapshot") if isinstance(parent, dict) else None
+        question = question or (previous or {}).get("question") or row.get("_choice") or ""
         journal = Journal(self, descriptor, rid, question, row.get("_request_id"),
                           row.get("_delivery") == "progressive", call)
         with self.mutex:
-            self.state.setdefault("runs", {})[rid] = descriptor
+            if previous and previous["status"] == "suspended":
+                previous.update(status="resumed", resumed_run_id=rid, clarification=None,
+                                revision=previous["revision"] + 1)
+            runs[rid] = descriptor
+            for old_id in list(runs):
+                if len(runs) <= 100:
+                    break
+                old = runs[old_id]
+                snapshot = old.get("snapshot", {}) if isinstance(old, dict) else {}
+                if (snapshot.get("status") in ("done", "failed", "cancelled", "resumed")
+                        and not snapshot.get("auxiliary_pending")):
+                    del runs[old_id]
             self.pending[rid] = time.monotonic() + 600
             self.persist()
         root = "/runs/" + rid

@@ -70,6 +70,34 @@ class ManagedSqliteSnapshot(BridgeCase):
         self.assertTrue(original.exists())
         self.assertEqual(original.read_bytes(), original_bytes)
 
+    def test_replacing_legacy_source_retires_managed_snapshot(self):
+        from scope_admin import _copy_sqlite_snapshot
+        original = self._database()
+        snapshot = _copy_sqlite_snapshot(self.home, original)
+        self.bridge.state["project"] = "project"
+        self.bridge.state["files"]["old"] = dict(path=str(original), db="old.sqlite",
+            ready=True, snapshot_path=str(snapshot.relative_to(self.home)))
+        self.bridge.add(str(original))
+        self.bridge.state["files"]["old"]["ready"] = True
+        self.bridge.collect_old()
+        self.assertFalse(snapshot.exists())
+        self.assertTrue(original.exists())
+
+    def test_managed_input_is_reused_and_cancel_removes_only_snapshot(self):
+        original = self._database()
+        from scope_admin import _copy_sqlite_snapshot
+        snapshot = _copy_sqlite_snapshot(self.home, original)
+        self.bridge.admin_source("global", "global", None, "add", {"path": str(snapshot)}, None, False)
+        path, row = self.scheduled.pop()[0][:2]
+        self.assertEqual(path, snapshot)
+        def cancel(*args):
+            row["cancelled"] = True
+            return dict(source=dict(id="late"), job_id="job")
+        self.bridge.submit_build = cancel
+        self.bridge.import_file(path, row)
+        self.assertFalse(snapshot.exists())
+        self.assertTrue(original.exists())
+
     def test_rejects_corrupt_and_empty_sqlite_without_creating_snapshot(self):
         bad = self.root / 'bad.sqlite'
         bad.write_bytes(b'SQLite format 3\x00not-a-database')

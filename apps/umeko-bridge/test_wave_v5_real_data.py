@@ -11,8 +11,7 @@ Run from ``apps/umeko-bridge`` with::
 
     python -m unittest test_wave_v5_real_data
 
-Set ``UMEKO_V5_REAL_PACK`` to use another checked-out copy of the real data
-pack.  The default is the shared path from the v0.5 contract.
+Set ``UMEKO_REAL_CSV_PACK`` to the real data pack to enable CSV tests.
 """
 from __future__ import annotations
 
@@ -33,10 +32,7 @@ from unittest.mock import patch
 import test_wave_documents as documents
 
 
-PACK = Path(os.environ.get(
-    "UMEKO_V5_REAL_PACK",
-    Path(__file__).resolve().parents[4] / "umeko-database" / "real-csv-pack" / "pack",
-))
+PACK = Path(os.environ["UMEKO_REAL_CSV_PACK"]) if os.environ.get("UMEKO_REAL_CSV_PACK") else None
 
 REAL_FILES = {
     "superstore": PACK / "01_superstore" / "superstore_orders.csv",
@@ -48,7 +44,7 @@ REAL_FILES = {
     "china_banks": PACK / "03_china_banks_2025" / "china_banks_2025_summary.csv",
     "world_co2": PACK / "04_world_co2_energy" / "world_co2_energy_2015_2023.csv",
     "netflix": PACK / "05_netflix_titles" / "netflix_titles.csv",
-}
+} if PACK else {}
 
 
 def available_real_files() -> dict[str, Path]:
@@ -139,6 +135,16 @@ class V5LoopbackChat(BaseHTTPRequestHandler):
 class RealPackContractTests(unittest.TestCase):
     """Cheap checks which keep the real-data assumptions explicit."""
 
+    def test_unset_csv_pack_disables_csv_fixtures(self):
+        import runpy
+        with patch.dict(os.environ):
+            os.environ.pop("UMEKO_REAL_CSV_PACK", None)
+            module = runpy.run_path(__file__)
+        self.assertEqual(module["available_real_files"](), {})
+        self.assertTrue(module["RealCSVStress"].__unittest_skip__)
+        self.assertTrue(module["RealPackContractTests"].test_real_pack_contains_the_five_required_datasets.__unittest_skip__)
+
+    @unittest.skipUnless(PACK, "UMEKO_REAL_CSV_PACK is unset")
     def test_real_pack_contains_the_five_required_datasets(self):
         files = available_real_files()
         from ingest import convert
@@ -314,6 +320,17 @@ class RealCSVStress(unittest.IsolatedAsyncioTestCase):
         resumed = resumed_response.json()
         self.assertNotEqual(resumed.get("status"), "error", resumed)
         final_rid = resumed.get("run_id", rid)
+        base = f"/admin/sessions/{documents.SID}"
+        parent = await self.http("GET", f"{base}/runs/{rid}")
+        self.assertEqual((parent["status"], parent["resumed_run_id"], parent["clarification"]),
+                         ("resumed", final_rid, None))
+        again = await self.client.post(f"{base}/runs/{rid}/resume", json={"choice": "same"})
+        self.assertEqual((again.status_code, again.json()["error"]), (409, "not_suspended"))
+        child = await self.http("GET", f"{base}/runs/{final_rid}")
+        self.assertEqual(child["question"], "需要选择日期口径")
+        history = await self.http("GET", f"{base}/history")
+        self.assertEqual(next(r["question"] for r in history["items"] if r["run_id"] == final_rid),
+                         child["question"])
         frame = next((item for item in resumed.get("sql_frames", []) if item.get("frame_id")), None)
         if frame:
             preview = await self.client.get(
@@ -375,6 +392,13 @@ class RealCSVStress(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(overlay_answer.get("csv"), overlay_answer)
         self.assertFalse(overlay_answer["auxiliary_pending"])
         self.assertNotIn("hidden_overlay_value", context)
+        for resource, item in (("synonyms", synonym), ("examples", example)):
+            url = f"{base}/{resource}/{item['id']}"
+            current = item["revision"]
+            for kwargs in (dict(params={"revision": current + 1}),
+                           dict(params={"revision": current}, json={"revision": current + 1})):
+                response = await self.client.request("DELETE", url, **kwargs)
+                self.assertEqual((response.status_code, response.json()["error_code"]), (409, "knowledge_conflict"))
         await self.http("DELETE", f"/admin/sessions/{documents.SID}/synonyms/{synonym['id']}")
         await self.http("DELETE", f"/admin/sessions/{documents.SID}/examples/{example['id']}")
         await self.http("DELETE", f"/admin/sessions/{documents.SID}/examples/{hidden_example['id']}")

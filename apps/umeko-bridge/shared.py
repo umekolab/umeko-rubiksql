@@ -476,7 +476,12 @@ class Service:
             elif method in ('PUT', 'PATCH', 'DELETE') and item:
                 try:
                     if method == 'DELETE':
-                        deleted = getattr(store, 'delete_' + singular)(*args, item, body.get('revision'))
+                        revision = body.get('revision', params.get('revision'))
+                        if 'revision' in body or 'revision' in params:
+                            if type(revision) not in (str, int):
+                                raise ValueError('invalid revision')
+                            revision = int(revision)
+                        deleted = getattr(store, 'delete_' + singular)(*args, item, revision)
                         result = {'deleted_' + singular + '_id': item} if deleted else None
                     else:
                         result = getattr(store, 'update_' + singular)(*args, item, body)
@@ -1010,7 +1015,7 @@ async def daemon(host_managed=False):
         elif request.url.path.startswith('/admin/'):
             from scope_admin import AdminError
             try:
-                raw = await request.body() if request.method in ('POST', 'PUT', 'PATCH') else b''
+                raw = await request.body() if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') else b''
                 body = json.loads(raw) if raw else {}
                 if not isinstance(body, dict):
                     raise ValueError('invalid body')

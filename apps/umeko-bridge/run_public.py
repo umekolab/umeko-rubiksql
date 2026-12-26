@@ -141,12 +141,16 @@ class Journal:
         from contextlib import closing
         db = self.b.root / "data" / "engine.db"
         if job.get("last_seq", 0) > self.cursor and db.is_file():
-            with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as conn:
-                events = conn.execute(
-                    "SELECT seq,type,json_extract(payload_json,'$.name'),"
-                    "CASE WHEN type IN ('warning','answer.ready') THEN payload_json END FROM run_events "
-                    "WHERE run_id=? AND seq>? AND seq<=? ORDER BY seq",
-                    (self.rid, self.cursor, job["last_seq"])).fetchall()
+            try:
+                with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True, timeout=.1)) as conn:
+                    events = conn.execute(
+                        "SELECT seq,type,json_extract(payload_json,'$.name'),"
+                        "CASE WHEN type IN ('warning','answer.ready') THEN payload_json END FROM run_events "
+                        "WHERE run_id=? AND seq>? AND seq<=? ORDER BY seq",
+                        (self.rid, self.cursor, job["last_seq"])).fetchall()
+            except sqlite3.Error:
+                # Leave the cursor untouched so the next poll can replay events.
+                events = []
             with self.b.mutex:
                 for seq, kind, name, warning in events:
                     self.cursor = seq
@@ -205,16 +209,29 @@ class Journal:
 
     def follow(self, row, output):
         def finish():
+            failures = 0
             while not self.b.closing.wait(.25):
                 if self.b._session_id() in getattr(self.b, "deleting_sessions", set()):
                     return
                 try:
                     job = self.b.api("/runs/" + self.rid)
                     self.observe(job)
+                    failures = 0
                 except (httpx.HTTPError, InterruptedError):
                     if self.b.closing.is_set():
                         return
-                    self.observe({"status": "failed", "error": "无法读取后续结果"})
+                    if self.snap["status"] == "done":
+                        failures += 1
+                        if failures < 3:
+                            continue
+                        with self.b.mutex:
+                            self.snap["auxiliary_pending"] = False
+                            self.snap["revision"] += 1
+                            self.stage("done")
+                            emit(self.d, "answer.updated", self.snap)
+                            self.b.persist()
+                    else:
+                        self.observe({"status": "failed", "error": "无法读取后续结果"})
                 if not self.snap["auxiliary_pending"]:
                     updated = dict(output, **self.snap)
                     updated["status"] = ("ok" if self.snap["status"] == "done"
@@ -256,7 +273,8 @@ def route(bridge, sid, rid, operation, fid, export, request, body):
             runs = bridge.state["runs"]
             if rid == "active" and method == "GET" and not operation:
                 recent = [dict(d["snapshot"]) for d in reversed(list(runs.values()))
-                          if isinstance(d, dict) and d.get("session_id") == sid and "snapshot" in d]
+                          if isinstance(d, dict) and d.get("session_id") == sid and "snapshot" in d
+                          and d["snapshot"]["status"] != "resumed"]
                 return {"runs": [s for i, s in enumerate(recent) if i < 20 or
                                  s["status"] == "running" or s["auxiliary_pending"]]}, 200
             d = runs.get(rid)
@@ -272,17 +290,25 @@ def route(bridge, sid, rid, operation, fid, export, request, body):
             if operation == "diagnosis":
                 return bridge.api(root + "/diagnosis?summary=true"), 200
             if operation == "events":
-                after = max(0, int(params.get("after", 0)), int(request.headers.get("last-event-id", 0)))
+                after = max(0, int(params.get("after", 0)), int(request.headers.get("last-event-id") or 0))
                 return StreamingResponse(stream(bridge, d, after), media_type="text/event-stream",
                                          headers={"Cache-Control": "no-cache"}), 200
             if fid and not export:
                 return preview(bridge, rid, fid, int(params.get("offset", 0)), int(params.get("limit", 50))), 200
         if method == "POST":
             if operation == "cancel":
-                return bridge.api(root + "/cancel", {}), 200
+                result = bridge.api(root + "/cancel", {})
+                if result.get("status") == "cancelled" or result.get("cancelled") is True:
+                    with bridge.mutex:
+                        current = d["snapshot"]
+                        if current["status"] == "suspended":
+                            current.update(status="cancelled", clarification=None, revision=current["revision"] + 1)
+                            emit(d, "run.cancelled", {})
+                            bridge.persist()
+                return result, 200
             if operation == "resume":
                 if snap["status"] != "suspended":
-                    raise AdminError(409, {"error": "not_suspended"})
+                    raise AdminError(409, {"error": "not_suspended", "error_code": "not_suspended"})
                 if any(body.get(k) is not None and not isinstance(body[k], str)
                        for k in ("choice", "text", "request_id")) or not (body.get("choice") or body.get("text")):
                     raise ValueError("missing choice or text")
@@ -302,6 +328,7 @@ def route(bridge, sid, rid, operation, fid, export, request, body):
                     with bridge.mutex:
                         if d["snapshot"]["main_frame_id"] == fid:
                             d["snapshot"]["export"] = dict(EMPTY_EXPORT, status="failed")
+                            bridge.persist()
                     raise
                 exported(bridge, d, fid, out["csv"])
                 return dict(status="ready", frame_id=fid, csv_path=out["csv"], download_url=None), 200
