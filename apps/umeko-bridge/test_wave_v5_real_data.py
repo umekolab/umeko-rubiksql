@@ -173,16 +173,32 @@ class RealPackContractTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("RUBIK_WEIGHTS") and available_real_files(),
                      "RUBIK_WEIGHTS and the v0.5 real CSV pack are required")
-class RealCSVStress(documents.Documents):
+class RealCSVStress(unittest.IsolatedAsyncioTestCase):
     """End-to-end bridge checks over all five real CSV dataset families."""
 
     async def asyncSetUp(self):
-        await super().asyncSetUp()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.home = self.root / "home"
+        self.enterContext(patch.dict(os.environ, RUBIK_HOME=str(self.home),
+                                     RUBIK_EMBED_MODEL="bge-base-zh-v1.5",
+                                     RUBIK_ANSWER_NUMBER_FEEDBACK="1",
+                                     RUBIK_ANSWER_NUMBER_CHECKER="1"))
+        self.fake = ThreadingHTTPServer(("127.0.0.1", 0), V5LoopbackChat)
+        self.addCleanup(self.fake.server_close)
+        self.addCleanup(self.fake.shutdown)
+        self.fake.calls, self.fake.source_ids = [], []
+        self.fake.sql_by_source, self.fake.clarify = {}, False
+        threading.Thread(target=self.fake.serve_forever, daemon=True).start()
+        self.settings = (f"http://127.0.0.1:{self.fake.server_port}/v1", "local", "offline")
+        await documents.Documents.start_daemon(self)
+        await documents.Documents.register(self)
         self.fake.RequestHandlerClass = V5LoopbackChat
-        self.fake.calls.clear()
-        self.fake.source_ids = []
-        self.fake.sql_by_source = {}
-        self.fake.clarify = False
+
+    async def http(self, method, route, **payload):
+        response = await self.client.request(method, route, json=payload)
+        self.assertTrue(response.is_success,
+                        (method, route, response.status_code, response.text))
+        return response.json()
 
     async def _import(self, path: Path, table: str):
         source = await self.http("POST", "/admin/scopes/global/sources", path=str(path))

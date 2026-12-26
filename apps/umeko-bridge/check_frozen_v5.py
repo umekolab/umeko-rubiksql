@@ -145,13 +145,17 @@ def run(exe: Path, weights: Path):
                     raise RuntimeError(f"frozen v5 event stream missing lifecycle events: {event_types}")
                 if snapshot.get("status") == "done" and not ({"answer.ready", "answer.updated"} & event_types):
                     raise RuntimeError(f"frozen v5 event stream missing answer event: {event_types}")
+                public_provenance = v4._admin(
+                    api, "GET", f"/admin/sessions/{sid}/runs/{rid}/number-provenance")
+                if not isinstance(public_provenance, dict):
+                    raise RuntimeError(f"public number provenance response invalid: {public_provenance}")
                 frame_id = snapshot.get("main_frame_id") or ((answer.get("sql_frames") or [{}])[0].get("frame_id"))
                 if frame_id:
                     preview = v4._admin(api, "GET", f"/admin/sessions/{sid}/runs/{rid}/frames/{frame_id}")
                     if preview.get("frame_id") != frame_id or "payload_limit_reached" not in preview:
                         raise RuntimeError(f"frame preview mismatch: {preview}")
                     export = v4._admin(api, "POST", f"/admin/sessions/{sid}/runs/{rid}/frames/{frame_id}/export")
-                    if not export.get("export_id"):
+                    if export.get("status") != "ready" or export.get("frame_id") != frame_id:
                         raise RuntimeError(f"frame export did not start: {export}")
                 diagnosis = v4._admin(api, "GET", f"/admin/sessions/{sid}/runs/{rid}/diagnosis")
                 if not isinstance(diagnosis, dict):
