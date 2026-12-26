@@ -8,7 +8,8 @@ from uuid import uuid4
 
 SCOPE_RE = re.compile(r"^(?:global|[0-9a-f]{12,32})$", re.ASCII)
 SESSION_RE = re.compile(r"^[0-9a-f]{12,32}$", re.ASCII)
-EXTENSIONS = frozenset((".csv", ".xlsx", ".xls"))
+EXTENSIONS = frozenset((".csv", ".xlsx", ".xls", ".sqlite", ".sqlite3", ".db"))
+SQLITE_EXTENSIONS = frozenset((".sqlite", ".sqlite3", ".db"))
 
 class AdminError(Exception):
     def __init__(self, status, payload):
@@ -87,6 +88,103 @@ def _path(value):
     if not p.is_file() or p.suffix.lower() not in EXTENSIONS: raise AdminError(400,{"error":"invalid_path"})
     return p
 
+
+def _sqlite_error(code, detail=None):
+    payload = {"error": code}
+    if detail:
+        payload["detail"] = str(detail)[:240]
+    return AdminError(400, payload)
+
+
+def _readonly_sqlite_uri(path):
+    """Build the read-only URI used for user supplied SQLite files.
+
+    ``file:<absolute-path>?mode=ro`` is intentional here.  Opening the input
+    through SQLite's URI read-only mode means validation and the Online Backup
+    API cannot create a journal, WAL, or schema change in the user's file.
+    """
+    return f"file:{Path(path).resolve()}?mode=ro"
+
+
+def _copy_sqlite_snapshot(root, path):
+    """Validate and copy a user SQLite database into bridge-owned storage.
+
+    The original file is opened read-only and is never used as a purge target.
+    A temporary destination is used so a failed backup cannot leave a partial
+    snapshot that a later import accidentally consumes.
+    """
+    root = Path(root).resolve()
+    path = Path(path).resolve()
+    if path.suffix.lower() not in SQLITE_EXTENSIONS:
+        return None
+    snapshots = root / "snapshots"
+    destination = temporary = None
+    try:
+        # Verify the file header before opening SQLite.  This gives encrypted
+        # databases a deterministic client error rather than an opaque query
+        # failure and avoids SQLite's create-on-open fallback for a bad path.
+        with path.open("rb") as stream:
+            if stream.read(16) != b"SQLite format 3\x00":
+                raise _sqlite_error("invalid_sqlite")
+        with closing(sqlite3.connect(_readonly_sqlite_uri(path), uri=True)) as source:
+            source.execute("PRAGMA query_only=ON")
+            integrity = source.execute("PRAGMA integrity_check").fetchone()
+            if not integrity or str(integrity[0]).lower() != "ok":
+                raise _sqlite_error("corrupt_sqlite", integrity[0] if integrity else None)
+            tables = [row[0] for row in source.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )]
+            if not tables:
+                raise _sqlite_error("empty_sqlite")
+            # Empty user tables are not useful sources and are explicitly
+            # rejected by the v0.5 snapshot contract.
+            if not any(source.execute(
+                    'SELECT COUNT(*) FROM "' + name.replace('"', '""') + '"'
+                ).fetchone()[0] for name in tables):
+                raise _sqlite_error("empty_sqlite")
+            try:
+                snapshots.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise _sqlite_error("sqlite_snapshot_unavailable", exc)
+            destination = snapshots / (uuid4().hex + ".sqlite")
+            temporary = destination.with_name(destination.name + ".tmp")
+            with closing(sqlite3.connect(temporary)) as destination_db:
+                source.backup(destination_db)
+                destination_db.commit()
+        with temporary.open("rb") as stream:
+            if stream.read(16) != b"SQLite format 3\x00":
+                raise _sqlite_error("invalid_sqlite_snapshot")
+        os.replace(temporary, destination)
+    except AdminError:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        if destination is not None:
+            destination.unlink(missing_ok=True)
+        raise
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        if destination is not None:
+            destination.unlink(missing_ok=True)
+        raise _sqlite_error("invalid_sqlite", exc)
+    return destination
+
+
+def _managed_snapshot_path(root, row):
+    """Resolve only bridge-owned snapshot paths persisted in a source row."""
+    value = row.get("snapshot_path")
+    if not value:
+        return None
+    root = Path(root).resolve()
+    try:
+        path = (root / value).resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("invalid managed snapshot path")
+    snapshots = root / "snapshots"
+    if path.parent != snapshots or path.suffix != ".sqlite":
+        raise ValueError("invalid managed snapshot path")
+    return path
+
 def _new_id(): return "src_"+uuid4().hex[:16]
 
 def _knowledge_revision(root, owner_kind, owner_id):
@@ -146,6 +244,13 @@ class AdminMixin:
                 removed += 1
             except OSError:
                 deferred.append(str(path))
+        snapshot = _managed_snapshot_path(self.root, row)
+        if snapshot is not None:
+            try:
+                snapshot.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                deferred.append(str(snapshot))
         if engine:
             from knowledge_store import clear_engine_projections
             clear_engine_projections(self.root, engine)
@@ -237,6 +342,10 @@ class AdminMixin:
                             self.persist()
             if row:
                 self._discard_candidate(owner, row)
+            # SQLite input is copied into bridge-owned storage before it is
+            # scheduled.  The user path remains display/duplicate metadata,
+            # while all conversion and purge operations use snapshot_path.
+            snapshot = _copy_sqlite_snapshot(self.root, path)
             now = time.time()
             sid = source_id or _new_id()
             target = dict(source_id=sid, source=sid, engine_id=None, db=uuid4().hex+'.sqlite',
@@ -249,6 +358,8 @@ class AdminMixin:
                           owner_kind=kind, owner_id=owner_id,
                           build_stage='building', is_candidate=bool(row),
                           snapshot_revision=_knowledge_revision(self.root, kind, owner_id))
+            if snapshot is not None:
+                target['snapshot_path'] = str(snapshot.relative_to(self.root))
             with self.mutex:
                 if row:
                     row['pending_rebuild'] = target
@@ -256,7 +367,7 @@ class AdminMixin:
                     files[sid] = row = target
                 self.persist()
                 result = _item(row, owner_id, kind)
-                self.schedule(path, target)
+                self.schedule(snapshot or path, target)
                 return result
 
     def recover_admin_scopes(self):
@@ -289,7 +400,7 @@ class AdminMixin:
                                       converting=False, chat_model_id=None)
                     elif target.get('converting') or not target.get('job'):
                         target.update(converting=True, state='received')
-                        self.schedule(Path(target['path']), target)
+                        self.schedule(_managed_snapshot_path(self.root, target) or Path(target['path']), target)
                     else:
                         target.update(state='learning', error_code=None)
             self.persist()
@@ -361,7 +472,8 @@ class AdminMixin:
                             target.pop('projected_descriptions', None)
                             target['build_stage'] = 'active'
                             target['updated_at'] = time.time()
-                            old = {k: row.get(k) for k in ('db', 'engine_id', 'source_id', 'source')}
+                            old = {k: row.get(k) for k in (
+                                'db', 'snapshot_path', 'engine_id', 'source_id', 'source')}
                             owner.setdefault('retired', []).append(old)
                             row.clear()
                             row.update(target)

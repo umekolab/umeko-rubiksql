@@ -137,7 +137,46 @@ def remove_temp(tmp):
         tmp.with_name(tmp.name + suffix).unlink(missing_ok=True)
 
 
+def _copy_sqlite(path: Path, dest: Path, progress=None):
+    """Copy a validated SQLite input with the Online Backup API.
+
+    Bridge-managed source snapshots are preferred, but accepting SQLite here
+    keeps the lower-level conversion worker safe when recovering an existing
+    row or when the standalone bridge imports a database directly.
+    """
+    tmp = dest.with_name(dest.name + '.tmp')
+    remove_temp(tmp)
+    try:
+        with path.open('rb') as stream:
+            if stream.read(16) != b'SQLite format 3\x00':
+                raise ValueError('invalid sqlite header')
+        uri = f'file:{path.resolve()}?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as source:
+            source.execute('PRAGMA query_only=ON')
+            check = source.execute('PRAGMA integrity_check').fetchone()
+            if not check or str(check[0]).lower() != 'ok':
+                raise ValueError('corrupt sqlite database')
+            tables = [row[0] for row in source.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )]
+            if not tables or not any(source.execute(
+                    'SELECT COUNT(*) FROM "' + name.replace('"', '""') + '"'
+                ).fetchone()[0] for name in tables):
+                raise ValueError('empty sqlite database')
+            with closing(sqlite3.connect(tmp)) as target:
+                source.backup(target)
+                target.commit()
+        os.replace(tmp, dest)
+        if progress:
+            progress(30, 30)
+        return tables
+    finally:
+        remove_temp(tmp)
+
+
 def convert(path: Path, dest: Path, progress=None):
+    if path.suffix.lower() in {'.sqlite', '.sqlite3', '.db'}:
+        return _copy_sqlite(path, dest, progress)
     tmp = dest.with_name(dest.name + '.tmp')
     remove_temp(tmp)
     layout = {}
