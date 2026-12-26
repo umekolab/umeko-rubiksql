@@ -172,6 +172,28 @@ def _run_descriptions_context(runner) -> str:
     return "\n".join(lines) if len(lines) > 2 else ""
 
 
+def _run_synonyms_context(runner) -> str:
+    """Render host terminology as hints while leaving the user's question intact."""
+    rows = getattr(runner, "run_synonyms", None) or []
+    if not rows:
+        return ""
+    lines = ["<active_run_synonyms>",
+             "These verified terminology hints apply only to the permitted tables. They explain wording and never rewrite the user's raw question."]
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        table = str(row.get("table_name", row.get("table", ""))).strip()
+        column = str(row.get("column_name", row.get("column", "")) or "").strip()
+        synonym = str(row.get("synonym") or "").strip()
+        canonical = str(row.get("canonical") or "").strip()
+        if not table or not synonym or not canonical:
+            continue
+        target = f"{table}.{column}" if column else table
+        lines.append(f"{target}: {synonym} = {canonical}")
+    lines.append("</active_run_synonyms>")
+    return "\n".join(lines) if len(lines) > 2 else ""
+
+
 async def build_context(scope: Scope, question: str, runner, injected: dict[str, set[str]], *, bound: bool = True,
                         mode: str | None = None) -> str:
     if mode == "documents":
@@ -188,6 +210,9 @@ async def build_context(scope: Scope, question: str, runner, injected: dict[str,
         descriptions = _run_descriptions_context(runner)
         if descriptions:
             parts.append(descriptions)
+        synonyms = _run_synonyms_context(runner)
+        if synonyms:
+            parts.append(synonyms)
         text = "\n".join(parts)
         return inline_input(runner.result_pages, "document_context", text) if bound else text
     sources = [_source_entry(s) for s in scope.sources]
@@ -214,5 +239,8 @@ async def build_context(scope: Scope, question: str, runner, injected: dict[str,
     descriptions = _run_descriptions_context(runner)
     if descriptions:
         parts.append(descriptions)
+    synonyms = _run_synonyms_context(runner)
+    if synonyms:
+        parts.append(synonyms)
     text = "\n".join(parts)
     return inline_input(runner.result_pages, "source_context", text) if bound else text

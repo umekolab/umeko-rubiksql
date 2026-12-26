@@ -29,6 +29,8 @@ log = logging.getLogger(__name__)
 _SOURCE = ContextVar("main_tool_source")
 _OWNER = ContextVar("main_tool_rule_owner", default="")
 _RUN_DESCRIPTIONS = ContextVar("main_tool_run_descriptions", default=())
+_RUN_SYNONYMS = ContextVar("main_tool_run_synonyms", default=())
+_RUN_EXAMPLES = ContextVar("main_tool_run_examples", default=())
 
 _CROSS_SCOPE_FIELDS = {"profile_desc", "profile_metrics", "knowledge_metadata"}
 
@@ -692,7 +694,7 @@ _EMBED_TIMER = ContextVar("main_tool_embed_timer", default=None)
 
 
 @contextmanager
-def bind_source(source, embed, owner: str = "", run_descriptions=None):
+def bind_source(source, embed, owner: str = "", run_descriptions=None, run_synonyms=None, run_examples=None):
     """把数据源与向量模型绑定到本次工具调用；向量化请求的用时累计在上下文里，工具正文用它写分段耗时日志。
 
     ``owner``：提问人的规则归属键。规则检索只看得到这个人自己保存的规则和数据源本身的规则；空串 = 谁的都看不到。
@@ -700,6 +702,8 @@ def bind_source(source, embed, owner: str = "", run_descriptions=None):
     token = _SOURCE.set(source)
     owner_token = _OWNER.set(owner or "")
     descriptions_token = _RUN_DESCRIPTIONS.set(tuple(run_descriptions or ()))
+    synonyms_token = _RUN_SYNONYMS.set(tuple(run_synonyms or ()))
+    examples_token = _RUN_EXAMPLES.set(tuple(run_examples or ()))
     timer = _EMBED_TIMER.set([0.0, 0])
 
     def timed_embed(text):
@@ -718,6 +722,8 @@ def bind_source(source, embed, owner: str = "", run_descriptions=None):
         _EMBED_TIMER.reset(timer)
         _OWNER.reset(owner_token)
         _RUN_DESCRIPTIONS.reset(descriptions_token)
+        _RUN_SYNONYMS.reset(synonyms_token)
+        _RUN_EXAMPLES.reset(examples_token)
         _SOURCE.reset(token)
 
 

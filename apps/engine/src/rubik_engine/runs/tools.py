@@ -208,7 +208,9 @@ class ToolRunner:
                  tool_result_directory=None, tool_result_run_id: str = "",
                  python_workspace=None, on_python_export: Callable | None = None, documents=None,
                  mode: str | None = None, run_rules: list[dict[str, Any]] | None = None,
-                 run_descriptions: list[dict[str, Any]] | None = None) -> None:
+                 run_descriptions: list[dict[str, Any]] | None = None,
+                 run_synonyms: list[dict[str, Any]] | None = None,
+                 run_examples: list[dict[str, Any]] | None = None) -> None:
         self.scope, self._embed = scope, embed
         #: 提问人的规则归属键：检索只看得到这个人保存的规则和数据源本身的规则
         self.owner = owner
@@ -220,6 +222,8 @@ class ToolRunner:
         self.mode = mode
         self.run_rules = list(run_rules or [])
         self.run_descriptions = list(run_descriptions or [])
+        self.run_synonyms = list(run_synonyms or [])
+        self.run_examples = list(run_examples or [])
         from ..documents.tools import DocumentCitationNumbers, SqlEntityEvidence
         self.document_entities = SqlEntityEvidence()
         self.used_documents = {}
@@ -382,7 +386,7 @@ class ToolRunner:
 
         from .facts import CURRENT
         facts = CURRENT.get()
-        with bind_source(source, self.embed, self.owner, self.run_descriptions), facts.span("retrieval", operation="trigger_rules", source_id=source.id) if facts else nullcontext():
+        with bind_source(source, self.embed, self.owner, self.run_descriptions, self.run_synonyms, self.run_examples), facts.span("retrieval", operation="trigger_rules", source_id=source.id) if facts else nullcontext():
             result = await self.threads.run(main_tools.match_rule_triggers, source.id, text, exclude_ids, self._session(source.id))
             self._remember_retrieved_tables(source, result)
             return result
@@ -1167,7 +1171,7 @@ class ToolRunner:
                     # Advisory probes and the real cursor start together only
                     # when a source execution is needed. Reuse issues neither.
                     size_task = asyncio.create_task(self.size_probe.before_sql(source, sql, dialect, probe_execute))
-                with bind_source(source, self.embed, self.owner, self.run_descriptions):
+                with bind_source(source, self.embed, self.owner, self.run_descriptions, self.run_synonyms, self.run_examples):
                     if name in KNOWLEDGE_TOOLS:
                         options = None
                         if name == "get_db_info":

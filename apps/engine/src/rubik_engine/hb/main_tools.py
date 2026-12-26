@@ -15,7 +15,7 @@ from rubiksql_hb.tools.grain import audit_measure_grain as _audit_measure_grain
 from rubiksql_hb.tools.sql import exec_sql, exec_session, save_temp, list_session_tables, close_session as _close_session, submit_sql as _submit_sql
 from rubiksql_hb.tools.knowledge import read_examples, add_example, add_synonym, resolve_synonyms, get_rules as _get_rules, match_rule_triggers as _match_rule_triggers, save_rule as _save_rule, update_rule as _update_rule, query_knowledge as _query_knowledge, QUERY_ENTITIES as _QUERY_ENTITIES, query_frame as _query_frame, _frame_vocab as _normalize_knowledge_spec, _normalize_where as _normalize_knowledge_where
 from rubiksql_hb.tools.template import render_sql_template
-from .main_runtime import _SOURCE_REGISTRY, _source, _ws_for, _db_url, _db_target, _external_sql_scope, _active_profile_for, _public_error, _public_input_error, _source_target_error
+from .main_runtime import _SOURCE_REGISTRY, _source, _ws_for, _db_url, _db_target, _external_sql_scope, _active_profile_for, _public_error, _public_input_error, _source_target_error, _RUN_EXAMPLES
 # 工具正文与 main 逐字一致；列检索与枚举值检索由 main_runtime 托管（常驻列向量索引 + 分段耗时日志）
 from .main_runtime import fuzzy_enum, fuzzy_enum_values
 
@@ -262,15 +262,29 @@ def get_examples(
     if not session_id:
         return [{"error": "get_examples failed: session_id is required for virtual example ids"}]
     try:
-        rows = read_examples(
-            _ws_for(db_id), db_id, question, top_k=top_k, menu=True,
-        )
+        # Verified host-selected examples are a run overlay. They are already
+        # permission-filtered by RunService and are retained in the same E-id
+        # namespace as ordinary retrieval, so expand_examples remains unchanged.
+        overlay = [dict(row) for row in _RUN_EXAMPLES.get()
+                   if isinstance(row, dict)
+                   and str(row.get("source_id", row.get("logical_source_id", db_id))) == str(db_id)]
+        overlay = [row for row in overlay if str(row.get("question") or "").strip() and str(row.get("sql") or "").strip()]
+        rows = overlay[:max(0, int(top_k))]
+        if len(rows) < int(top_k):
+            existing = {str(row.get("id")) for row in rows if row.get("id") is not None}
+            persisted = read_examples(
+                _ws_for(db_id), db_id, question, top_k=top_k, menu=True,
+            )
+            rows.extend(row for row in persisted if str(row.get("entity_id") or row.get("object_id") or "") not in existing)
+        rows = rows[:max(0, int(top_k))]
         out = []
         for row in rows:
             if row.get("error"):
                 out.append(row)
                 continue
-            source_id = str(row.get("entity_id") or row.get("object_id") or "")
+            source_id = str(row.get("entity_id") or row.get("object_id") or row.get("id") or "")
+            if any(row is item for item in overlay):
+                source_id = "run:" + source_id
             virtual_id = knowledge_sessions.retain(
                 session_id, "example", db_id, source_id, row,
             )

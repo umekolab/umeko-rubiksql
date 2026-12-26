@@ -88,6 +88,10 @@ class RunIn(BaseModel):
     run_rules: list[dict[str, Any]] = Field(default_factory=list)
     run_descriptions: list[dict[str, Any]] = Field(default_factory=list)
     description_revisions: dict[str, Any] = Field(default_factory=dict)
+    run_synonyms: list[dict[str, Any]] = Field(default_factory=list)
+    run_examples: list[dict[str, Any]] = Field(default_factory=list)
+    synonym_revisions: dict[str, Any] = Field(default_factory=dict)
+    example_revisions: dict[str, Any] = Field(default_factory=dict)
     session_key: str | None = None
 
 

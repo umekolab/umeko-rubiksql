@@ -156,6 +156,164 @@ class RunService:
                 break
         return output
 
+    @staticmethod
+    def _bounded_synonyms(synonyms: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        """Normalize host-provided terminology without allowing prompt-sized records."""
+        output = []
+        for raw in synonyms or []:
+            if not isinstance(raw, dict) or raw.get("id") is None:
+                continue
+            table = raw.get("table_name", raw.get("table"))
+            synonym = str(raw.get("synonym") or "").strip()
+            canonical = str(raw.get("canonical") or "").strip()
+            if not isinstance(table, str) or not table.strip() or not synonym or not canonical:
+                continue
+            item = {str(k): v for k, v in raw.items() if k in {
+                "id", "revision", "scope", "scope_id", "logical_source_id", "source_id",
+                "table_name", "table", "column_name", "column", "synonym", "canonical",
+                "enabled", "updated_at"}}
+            item["id"] = str(item["id"])
+            item["table_name"] = table.strip()[:512]
+            item["column_name"] = str(item.get("column_name", item.get("column", "")) or "").strip()[:512]
+            item["synonym"] = synonym[:400]
+            item["canonical"] = canonical[:400]
+            item["enabled"] = bool(item.get("enabled", True))
+            if item["enabled"]:
+                output.append(item)
+            if len(output) >= 200:
+                break
+        return output
+
+    @staticmethod
+    def _bounded_examples(examples: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        """Normalize verified Q->SQL overlays and their table references."""
+        import json
+        output = []
+        for raw in examples or []:
+            if not isinstance(raw, dict) or raw.get("id") is None:
+                continue
+            question = str(raw.get("question") or "").strip()
+            sql = str(raw.get("sql") or "").strip()
+            if not question or not sql or not bool(raw.get("verified_by_user", True)) or not bool(raw.get("enabled", True)):
+                continue
+            refs = raw.get("referenced_tables")
+            if refs is None:
+                refs = raw.get("referenced_tables_json", [])
+            if isinstance(refs, str):
+                try:
+                    refs = json.loads(refs)
+                except (TypeError, ValueError):
+                    refs = []
+            if not isinstance(refs, list) or any(not isinstance(ref, str) or not ref.strip() for ref in refs):
+                continue
+            item = {str(k): v for k, v in raw.items() if k in {
+                "id", "revision", "scope", "scope_id", "logical_source_id", "source_id",
+                "question", "sql", "referenced_tables", "referenced_tables_json", "notes",
+                "origin_run_id", "origin_frame_id", "verified_by_user", "enabled", "updated_at"}}
+            item["id"] = str(item["id"])
+            item["question"] = question[:4000]
+            item["sql"] = sql[:12000]
+            item["referenced_tables"] = list(dict.fromkeys(str(ref).strip()[:512] for ref in refs))
+            item["notes"] = str(item.get("notes") or "")[:2000]
+            item["verified_by_user"] = True
+            item["enabled"] = True
+            output.append(item)
+            if len(output) >= 100:
+                break
+        return output
+
+    @staticmethod
+    def _filter_run_knowledge(scope: Scope, synonyms: list[dict[str, Any]] | None,
+                              examples: list[dict[str, Any]] | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Keep only overlays whose source and every referenced table are visible."""
+        from ..hb.main_runtime import relation_id
+
+        sources = {str(source.id): source for source in scope.sources}
+        visible: dict[str, dict[str, Any]] = {}
+        for source in scope.sources:
+            for table in source.visible_tables:
+                names = {str(table.name), str(source.relation_name(table)), str(relation_id(table))}
+                for name in names:
+                    visible.setdefault(name.casefold(), {})[str(source.id)] = table
+
+        def matches(source_id: str | None, ref: str) -> list[tuple[str, Any]]:
+            if not isinstance(ref, str) or not ref.strip():
+                return []
+            folded = ref.strip().casefold()
+            if source_id:
+                source = sources.get(str(source_id))
+                if source is None:
+                    return []
+                return [(str(source.id), table) for table in source.match_visible(ref)]
+            return [(sid, table) for sid, table in visible.get(folded, {}).items()]
+
+        accepted_synonyms = []
+        for raw in synonyms or []:
+            sid = raw.get("source_id", raw.get("logical_source_id"))
+            hits = matches(str(sid) if sid is not None else None, str(raw.get("table_name", raw.get("table", ""))))
+            if len(hits) != 1:
+                continue
+            item = dict(raw)
+            item["source_id"] = hits[0][0]
+            accepted_synonyms.append(item)
+
+        accepted_examples = []
+        for raw in examples or []:
+            sid = raw.get("source_id", raw.get("logical_source_id"))
+            refs = raw.get("referenced_tables") or []
+            # A verified example without an explicit table boundary cannot be
+            # proven safe under a restricted run scope.
+            if not refs:
+                continue
+            # Include table references parsed from SQL, even if the host's
+            # metadata list was incomplete. This keeps a denied relation from
+            # hiding behind an under-specified referenced_tables field.
+            candidate_sources = [sources.get(str(sid))] if sid is not None else list(scope.sources)
+            candidate_sources = [source for source in candidate_sources if source is not None]
+            parsed_by_source: dict[str, list[str]] = {}
+            for candidate in candidate_sources:
+                try:
+                    import sqlglot
+                    from sqlglot import exp
+                    from ..sources.kinds import get as get_kind
+                    from ..sources.kinds.engine import resolve
+                    dialect = resolve(get_kind(candidate.kind).sql.sqlglot_dialect, candidate.spec.connection)
+                    tree = sqlglot.parse_one(str(raw.get("sql") or ""), read=dialect)
+                    ctes = {cte.alias_or_name.casefold() for cte in tree.find_all(exp.CTE)}
+                    parsed = []
+                    for table in tree.find_all(exp.Table):
+                        ref = f"{table.db}.{table.name}" if table.db else table.name
+                        if ref.casefold() not in ctes:
+                            parsed.append(ref)
+                    parsed_by_source[str(candidate.id)] = list(dict.fromkeys(parsed))
+                except Exception:
+                    parsed_by_source[str(candidate.id)] = []
+            if sid is None:
+                candidate_ids = {source_id for ref in refs for source_id, _ in matches(None, ref)}
+                candidate_ids = {source_id for source_id, parsed in parsed_by_source.items()
+                                 if any(matches(source_id, ref) for ref in parsed)} if not candidate_ids else candidate_ids
+                if len(candidate_ids) != 1:
+                    continue
+                sid = next(iter(candidate_ids))
+            source = sources.get(str(sid))
+            if source is None:
+                continue
+            refs = list(dict.fromkeys([*refs, *parsed_by_source.get(str(source.id), [])]))
+            resolved = []
+            for ref in refs:
+                hits = matches(str(sid) if sid is not None else None, ref)
+                if len(hits) != 1:
+                    resolved = []
+                    break
+                resolved.append(hits[0])
+            if not resolved:
+                continue
+            item = dict(raw)
+            if resolved:
+                item["source_id"] = resolved[0][0]
+            accepted_examples.append(item)
+        return accepted_synonyms, accepted_examples
+
     def _admit_document_bindings(self, bindings: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         """Resolve live container and collection revisions at run admission."""
         normalized = self._canonical_bindings(bindings)
@@ -202,7 +360,11 @@ class RunService:
     def _run_snapshot(self, *, mode: str, scope: list[str], pinned: dict[str, int] | None,
                       bindings: list[dict[str, Any]] | None, rules: list[dict[str, Any]] | None,
                       session_key: str | None, descriptions: list[dict[str, Any]] | None = None,
-                      description_revisions: dict[str, Any] | None = None) -> dict[str, Any]:
+                      description_revisions: dict[str, Any] | None = None,
+                      synonyms: list[dict[str, Any]] | None = None,
+                      examples: list[dict[str, Any]] | None = None,
+                      synonym_revisions: dict[str, Any] | None = None,
+                      example_revisions: dict[str, Any] | None = None) -> dict[str, Any]:
         source_versions = {str(key): value for key, value in (pinned or {}).items()}
         for source_id in scope:
             if source_id in source_versions:
@@ -214,15 +376,28 @@ class RunService:
         for row in rules or []:
             if isinstance(row, dict) and row.get("id") is not None:
                 rule_revisions[str(row["id"])] = row.get("revision")
+        synonym_revisions = dict(synonym_revisions or {})
+        example_revisions = dict(example_revisions or {})
+        for row in synonyms or []:
+            if isinstance(row, dict) and row.get("id") is not None and row.get("revision") is not None:
+                synonym_revisions[str(row["id"])] = row["revision"]
+        for row in examples or []:
+            if isinstance(row, dict) and row.get("id") is not None and row.get("revision") is not None:
+                example_revisions[str(row["id"])] = row["revision"]
         return {"mode": mode, "session_key": session_key, "source_versions": source_versions,
                 "document_bindings": self._canonical_bindings(bindings), "rule_revisions": rule_revisions,
                 "run_descriptions": self._bounded_descriptions(descriptions),
-                "description_revisions": dict(description_revisions or {})}
+                "description_revisions": dict(description_revisions or {}),
+                "synonym_revisions": synonym_revisions, "example_revisions": example_revisions}
 
     def _live_snapshot_matches(self, snapshot: dict[str, Any], *, mode: str, scope: list[str],
                                bindings: list[dict[str, Any]], rules: list[dict[str, Any]],
                                session_key: str | None, descriptions: list[dict[str, Any]] | None = None,
-                               description_revisions: dict[str, Any] | None = None) -> bool:
+                               description_revisions: dict[str, Any] | None = None,
+                               synonyms: list[dict[str, Any]] | None = None,
+                               examples: list[dict[str, Any]] | None = None,
+                               synonym_revisions: dict[str, Any] | None = None,
+                               example_revisions: dict[str, Any] | None = None) -> bool:
         if not isinstance(snapshot, dict):
             return False
         if snapshot.get("mode", mode) != mode or snapshot.get("session_key") != session_key:
@@ -236,7 +411,9 @@ class RunService:
             return False
         expected = self._run_snapshot(mode=mode, scope=scope, pinned=snapshot.get("source_versions"),
                                       bindings=live_bindings, rules=rules, session_key=session_key,
-                                      descriptions=descriptions, description_revisions=description_revisions)
+                                      descriptions=descriptions, description_revisions=description_revisions,
+                                      synonyms=synonyms, examples=examples,
+                                      synonym_revisions=synonym_revisions, example_revisions=example_revisions)
         saved_sources = snapshot.get("source_versions", {})
         if saved_sources:
             for source_id, version in saved_sources.items():
@@ -246,7 +423,9 @@ class RunService:
         return (self._canonical_bindings(snapshot.get("document_bindings")) == expected["document_bindings"]
                 and snapshot.get("rule_revisions", {}) == expected["rule_revisions"]
                 and self._bounded_descriptions(snapshot.get("run_descriptions")) == expected["run_descriptions"]
-                and snapshot.get("description_revisions", {}) == expected["description_revisions"])
+                and snapshot.get("description_revisions", {}) == expected["description_revisions"]
+                and snapshot.get("synonym_revisions", {}) == expected["synonym_revisions"]
+                and snapshot.get("example_revisions", {}) == expected["example_revisions"])
 
     def diagnosis_summary(self, run_id: str) -> dict[str, Any]:
         from .diagnosis import diagnosis_summary
@@ -695,7 +874,8 @@ class RunService:
         # The web recalculates access before every attempt. Never return the
         # earlier run id to a retry with a different owner or permission scope.
         fields = ("project_id", "source_ids", "allow_cross_project_sources", "owner_key", "conversation_key", "table_policy", "collection_policy",
-                  "resume_run_id", "restart_interrupted", "answer", "chat_model_id", "mode", "document_bindings", "run_rules", "run_descriptions", "description_revisions", "session_key")
+                  "resume_run_id", "restart_interrupted", "answer", "chat_model_id", "mode", "document_bindings", "run_rules", "run_descriptions", "description_revisions",
+                  "run_synonyms", "run_examples", "synonym_revisions", "example_revisions", "session_key")
         identity = {field: body[field] for field in fields if body.get(field) is not None}
         with self._creation_lock:
             existing = self.db.one("SELECT id, scope_json FROM runs WHERE client_ref=? AND json_extract(scope_json,'$.request_key')=?", (client_ref, key))
@@ -783,6 +963,8 @@ class RunService:
                           document_bindings=body.get("document_bindings") or [], run_rules=body.get("run_rules") or [],
                           run_descriptions=body.get("run_descriptions") or [],
                           description_revisions=body.get("description_revisions") or {},
+                          run_synonyms=body.get("run_synonyms") or [], run_examples=body.get("run_examples") or [],
+                          synonym_revisions=body.get("synonym_revisions") or {}, example_revisions=body.get("example_revisions") or {},
                           session_key=body.get("session_key"))
         try:
             from .diagnosis_context import record_source_context
@@ -839,19 +1021,35 @@ class RunService:
         requested_desc_rev = body.get("description_revisions")
         if requested_desc_rev is not None and requested_desc_rev != parent_scope.get("description_revisions", {}):
             raise Conflict("描述版本已变化，不能续跑", code="snapshot_changed")
+        requested_synonyms = body.get("run_synonyms")
+        if requested_synonyms is not None and self._bounded_synonyms(requested_synonyms) != parent_scope.get("run_synonyms", []):
+            raise Conflict("同义词范围已变化，不能续跑", code="snapshot_changed")
+        requested_examples = body.get("run_examples")
+        if requested_examples is not None and self._bounded_examples(requested_examples) != parent_scope.get("run_examples", []):
+            raise Conflict("示例范围已变化，不能续跑", code="snapshot_changed")
+        requested_syn_rev = body.get("synonym_revisions")
+        if requested_syn_rev is not None and requested_syn_rev != parent_scope.get("synonym_revisions", {}):
+            raise Conflict("同义词版本已变化，不能续跑", code="snapshot_changed")
+        requested_ex_rev = body.get("example_revisions")
+        if requested_ex_rev is not None and requested_ex_rev != parent_scope.get("example_revisions", {}):
+            raise Conflict("示例版本已变化，不能续跑", code="snapshot_changed")
         snapshot = parent_scope.get("run_snapshot") or self._run_snapshot(
             mode=parent_scope.get("mode", "tables"), scope=parent_scope.get("source_ids", []),
             pinned=loads(parent["knowledge_json"], None),
             bindings=parent_scope.get("document_bindings", []), rules=parent_scope.get("run_rules", []),
             session_key=stored_session, descriptions=parent_scope.get("run_descriptions", []),
-            description_revisions=parent_scope.get("description_revisions", {}))
+            description_revisions=parent_scope.get("description_revisions", {}),
+            synonyms=parent_scope.get("run_synonyms", []), examples=parent_scope.get("run_examples", []),
+            synonym_revisions=parent_scope.get("synonym_revisions", {}), example_revisions=parent_scope.get("example_revisions", {}))
         if not self._live_snapshot_matches(snapshot, mode=parent_scope.get("mode", "tables"),
                                            scope=parent_scope.get("source_ids", []),
                                            bindings=parent_scope.get("document_bindings", []),
                                            rules=parent_scope.get("run_rules", []),
                                            session_key=stored_session,
                                            descriptions=parent_scope.get("run_descriptions", []),
-                                           description_revisions=parent_scope.get("description_revisions", {})):
+                                           description_revisions=parent_scope.get("description_revisions", {}),
+                                           synonyms=parent_scope.get("run_synonyms", []), examples=parent_scope.get("run_examples", []),
+                                           synonym_revisions=parent_scope.get("synonym_revisions", {}), example_revisions=parent_scope.get("example_revisions", {})):
             raise Conflict("文档或规则范围已变化，不能续跑", code="snapshot_changed")
         # 续跑带来的策略覆盖父 run 的（权限可能在等待期间变了）；缺省沿用父 run 的
         policy = parse_policies(body["table_policy"]) if "table_policy" in body and body["table_policy"] is not None else parse_policies(parent_scope.get("table_policy"))
@@ -875,11 +1073,13 @@ class RunService:
             run_rules=parent_scope.get("run_rules", []), session_key=stored_session,
             run_descriptions=parent_scope.get("run_descriptions", []),
             description_revisions=parent_scope.get("description_revisions", {}),
+            run_synonyms=parent_scope.get("run_synonyms", []), run_examples=parent_scope.get("run_examples", []),
+            synonym_revisions=parent_scope.get("synonym_revisions", {}), example_revisions=parent_scope.get("example_revisions", {}),
         )
         self.db.execute("UPDATE runs SET status = 'resumed', finished_at = COALESCE(finished_at, ?) WHERE id = ?", (now_iso(), parent_id))
         return run
 
-    def _start(self, *, project_id: str, scope: list[str], chat_model_id: str, question: str, history: list, client_ref: str | None, parent: str | None, resume_answer: dict | None, table_policy: dict[str, TablePolicy] | None = None, followups: bool = True, chart: bool = True, pinned: dict[str, int] | None = None, owner: str = "", proposals: bool = True, diagnostics: bool = False, conversation_key: str = "", previous_run_ids: list[str] | None = None, collection_policy: dict[str, Any] | None = None, pasted_blocks: list[dict[str, str]] | None = None, request_key: str | None = None, request_identity: dict[str, Any] | None = None, mode: str = "tables", document_bindings: list[dict[str, Any]] | None = None, run_rules: list[dict[str, Any]] | None = None, run_descriptions: list[dict[str, Any]] | None = None, description_revisions: dict[str, Any] | None = None, session_key: str | None = None) -> dict[str, Any]:
+    def _start(self, *, project_id: str, scope: list[str], chat_model_id: str, question: str, history: list, client_ref: str | None, parent: str | None, resume_answer: dict | None, table_policy: dict[str, TablePolicy] | None = None, followups: bool = True, chart: bool = True, pinned: dict[str, int] | None = None, owner: str = "", proposals: bool = True, diagnostics: bool = False, conversation_key: str = "", previous_run_ids: list[str] | None = None, collection_policy: dict[str, Any] | None = None, pasted_blocks: list[dict[str, str]] | None = None, request_key: str | None = None, request_identity: dict[str, Any] | None = None, mode: str = "tables", document_bindings: list[dict[str, Any]] | None = None, run_rules: list[dict[str, Any]] | None = None, run_descriptions: list[dict[str, Any]] | None = None, description_revisions: dict[str, Any] | None = None, run_synonyms: list[dict[str, Any]] | None = None, run_examples: list[dict[str, Any]] | None = None, synonym_revisions: dict[str, Any] | None = None, example_revisions: dict[str, Any] | None = None, session_key: str | None = None) -> dict[str, Any]:
         with self._lock:
             running = sum(1 for t in self._tasks.values() if not t.done()) + self._starting_runs
             if running >= self.settings.max_concurrent_runs:
@@ -898,15 +1098,23 @@ class RunService:
                     raise Unprocessable("没有可访问的文档", code="no_documents")
             run_rules = self._bounded_rules(run_rules)
             run_descriptions = self._bounded_descriptions(run_descriptions)
+            run_synonyms = self._bounded_synonyms(run_synonyms)
+            run_examples = self._bounded_examples(run_examples)
             run_snapshot = self._run_snapshot(mode=mode, scope=scope, pinned=pinned,
                                               bindings=document_bindings, rules=run_rules,
                                               session_key=session_key, descriptions=run_descriptions,
-                                              description_revisions=description_revisions)
+                                              description_revisions=description_revisions,
+                                              synonyms=run_synonyms, examples=run_examples,
+                                              synonym_revisions=synonym_revisions, example_revisions=example_revisions)
             scope_json: dict[str, Any] = {"source_ids": scope, "followups": followups, "chart": chart, "diagnostics": diagnostics,
                                          "mode": mode, "document_bindings": document_bindings,
                                          "run_rules": run_rules,
                                          "run_descriptions": run_descriptions,
                                          "description_revisions": dict(description_revisions or {}),
+                                         "run_synonyms": run_synonyms,
+                                         "run_examples": run_examples,
+                                         "synonym_revisions": dict(synonym_revisions or {}),
+                                         "example_revisions": dict(example_revisions or {}),
                                          "run_snapshot": run_snapshot,
                                          **({"session_key": session_key} if session_key else {})}
             if request_key:
@@ -938,7 +1146,7 @@ class RunService:
             )
             with self._lock:
                 loop = self._loop or asyncio.get_running_loop()
-                coro = self._execute(run_id, scope, chat_model_id, question, history, parent, resume_answer, table_policy, followups, pinned, chart, owner, proposals, diagnostics, mode=mode, document_bindings=document_bindings, run_rules=run_rules, run_descriptions=run_descriptions, description_revisions=description_revisions)
+                coro = self._execute(run_id, scope, chat_model_id, question, history, parent, resume_answer, table_policy, followups, pinned, chart, owner, proposals, diagnostics, mode=mode, document_bindings=document_bindings, run_rules=run_rules, run_descriptions=run_descriptions, description_revisions=description_revisions, run_synonyms=run_synonyms, run_examples=run_examples, synonym_revisions=synonym_revisions, example_revisions=example_revisions)
                 try:
                     asyncio.get_running_loop()
                     task = loop.create_task(coro)
@@ -1206,7 +1414,7 @@ class RunService:
                           if (row := self.db.one("SELECT active_version FROM sources WHERE id=?", (sid,))) is not None}
         return active, embed_client, pinned, self.models.chat_client(chat_model_id), self.models.get_chat(chat_model_id).model
 
-    async def _execute(self, run_id: str, scope_ids: list[str], chat_model_id: str, question: str, history: list, parent: str | None, resume_answer: dict | None, table_policy: dict[str, TablePolicy] | None = None, followups: bool = True, pinned: dict[str, int] | None = None, chart: bool = True, owner: str = "", proposals: bool = True, diagnostics: bool = False, *, mode: str = "tables", document_bindings: list[dict[str, Any]] | None = None, run_rules: list[dict[str, Any]] | None = None, run_descriptions: list[dict[str, Any]] | None = None, description_revisions: dict[str, Any] | None = None) -> None:
+    async def _execute(self, run_id: str, scope_ids: list[str], chat_model_id: str, question: str, history: list, parent: str | None, resume_answer: dict | None, table_policy: dict[str, TablePolicy] | None = None, followups: bool = True, pinned: dict[str, int] | None = None, chart: bool = True, owner: str = "", proposals: bool = True, diagnostics: bool = False, *, mode: str = "tables", document_bindings: list[dict[str, Any]] | None = None, run_rules: list[dict[str, Any]] | None = None, run_descriptions: list[dict[str, Any]] | None = None, description_revisions: dict[str, Any] | None = None, run_synonyms: list[dict[str, Any]] | None = None, run_examples: list[dict[str, Any]] | None = None, synonym_revisions: dict[str, Any] | None = None, example_revisions: dict[str, Any] | None = None) -> None:
         # The Future returned by run_coroutine_threadsafe becomes cancelled
         # before coroutine cleanup finishes. Retain the actual task so a purge
         # can await SQL cursor and workspace disposal.
@@ -1289,7 +1497,9 @@ class RunService:
                 stored_identity.get("run_snapshot", {}), mode=mode, scope=scope_ids,
                 bindings=document_bindings or [], rules=run_rules or [],
                 session_key=stored_identity.get("session_key"), descriptions=run_descriptions or [],
-                description_revisions=description_revisions or {})
+                description_revisions=description_revisions or {}, synonyms=run_synonyms or [],
+                examples=run_examples or [], synonym_revisions=synonym_revisions or {},
+                example_revisions=example_revisions or {})
             if not held_snapshot_ok:
                 if held is not None:
                     await self._storage(held[0].close)
@@ -1324,6 +1534,9 @@ class RunService:
                 for source in scope.sources:
                     await self._storage(source.cancel_sql)
                 raise asyncio.CancelledError()
+            # Host overlays are defense-in-depth filtered against the actual opened
+            # scope. A caller may know an id but can never widen this visible table set.
+            run_synonyms, run_examples = self._filter_run_knowledge(scope, run_synonyms, run_examples)
             # 这轮用的知识库版本落库：续跑据此钉版本；done 事件带上它，回答页据此标注
             knowledge = {s.id: s.meta.version for s in scope.sources}
             await self._storage(self.db.execute, "UPDATE runs SET knowledge_json = ? WHERE id = ?", (dumps(knowledge), run_id))
@@ -1360,7 +1573,8 @@ class RunService:
                                     tool_result_directory=self.settings.data_dir / "tool-results",
                                     tool_result_run_id=loads(run_scope["scope_json"], {}).get("tool_result_run_id", run_id),
                                     python_workspace=InputAccessPythonWorkspace(self.settings.python_workspace_config),
-                                    mode=mode, run_rules=run_rules or [], run_descriptions=run_descriptions or [])
+                                    mode=mode, run_rules=run_rules or [], run_descriptions=run_descriptions or [],
+                                    run_synonyms=run_synonyms or [], run_examples=run_examples or [])
             else:
                 runner._embed = question_embedding(embed_client, self.settings.query_embed_timeout_s)
             # Clarification restoration and freshly opened runners use the
@@ -1369,6 +1583,8 @@ class RunService:
             runner.mode = mode
             runner.run_rules = list(run_rules or [])
             runner.run_descriptions = list(run_descriptions or [])
+            runner.run_synonyms = list(run_synonyms or [])
+            runner.run_examples = list(run_examples or [])
             runner.result_pages.pasted_file_settings = self.settings
             current_run = await self._storage(self.db.one, "SELECT project_id,scope_json FROM runs WHERE id=?", (run_id,))
             current_identity = loads(current_run["scope_json"], {})
@@ -1472,6 +1688,10 @@ class RunService:
                     self._retain_auxiliary(run_id, runner, scope, background, auxiliary_gate,
                                            payload, client, spent, delivery)
                     retained = True
+                    # Keep a stable pre-auxiliary snapshot for progressive
+                    # consumers. The subsequent done event remains backward
+                    # compatible and auxiliary updates can replace it.
+                    emit("answer.ready", payload)
                 emit("done", payload)
                 if auxiliary_gate is not None:
                     # The checked answer is usable now. Diagnostic saving is
