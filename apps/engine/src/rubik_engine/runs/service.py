@@ -194,7 +194,7 @@ class RunService:
                 continue
             question = str(raw.get("question") or "").strip()
             sql = str(raw.get("sql") or "").strip()
-            if not question or not sql or not bool(raw.get("verified_by_user", True)) or not bool(raw.get("enabled", True)):
+            if not question or not sql or raw.get("verified_by_user") is not True or not bool(raw.get("enabled", True)):
                 continue
             refs = raw.get("referenced_tables")
             if refs is None:
@@ -265,53 +265,21 @@ class RunService:
             # proven safe under a restricted run scope.
             if not refs:
                 continue
-            # Include table references parsed from SQL, even if the host's
-            # metadata list was incomplete. This keeps a denied relation from
-            # hiding behind an under-specified referenced_tables field.
-            candidate_sources = [sources.get(str(sid))] if sid is not None else list(scope.sources)
-            candidate_sources = [source for source in candidate_sources if source is not None]
-            parsed_by_source: dict[str, list[str]] = {}
-            for candidate in candidate_sources:
-                try:
-                    import sqlglot
-                    from sqlglot import exp
-                    from ..sources.kinds import get as get_kind
-                    from ..sources.kinds.engine import resolve
-                    dialect = resolve(get_kind(candidate.kind).sql.sqlglot_dialect, candidate.spec.connection)
-                    tree = sqlglot.parse_one(str(raw.get("sql") or ""), read=dialect)
-                    ctes = {cte.alias_or_name.casefold() for cte in tree.find_all(exp.CTE)}
-                    parsed = []
-                    for table in tree.find_all(exp.Table):
-                        ref = f"{table.db}.{table.name}" if table.db else table.name
-                        if ref.casefold() not in ctes:
-                            parsed.append(ref)
-                    parsed_by_source[str(candidate.id)] = list(dict.fromkeys(parsed))
-                except Exception:
-                    parsed_by_source[str(candidate.id)] = []
-            if sid is None:
-                candidate_ids = {source_id for ref in refs for source_id, _ in matches(None, ref)}
-                candidate_ids = {source_id for source_id, parsed in parsed_by_source.items()
-                                 if any(matches(source_id, ref) for ref in parsed)} if not candidate_ids else candidate_ids
-                if len(candidate_ids) != 1:
-                    continue
-                sid = next(iter(candidate_ids))
-            source = sources.get(str(sid))
-            if source is None:
+            # Apply the same read-only SQL guard as run_sql. A dishonest or
+            # incomplete metadata list cannot authorize an undeclared table.
+            from ..sources.guard import check_sql
+            from ..sources.kinds import get as get_kind
+            candidates = [source for source in scope.sources
+                          if (sid is None or str(source.id) == str(sid))
+                          and all(len(matches(str(source.id), ref)) == 1 for ref in refs)]
+            if len(candidates) != 1:
                 continue
-            refs = list(dict.fromkeys([*refs, *parsed_by_source.get(str(source.id), [])]))
-            resolved = []
-            for ref in refs:
-                hits = matches(str(sid) if sid is not None else None, ref)
-                if len(hits) != 1:
-                    resolved = []
-                    break
-                resolved.append(hits[0])
-            if not resolved:
-                continue
-            item = dict(raw)
-            if resolved:
-                item["source_id"] = resolved[0][0]
-            accepted_examples.append(item)
+            source = candidates[0]
+            guard = check_sql(raw["sql"], traits=get_kind(source.kind).sql,
+                              connection=source.spec.connection, max_rows=0,
+                              allowed_tables={source.relation_name(t) for t in source.visible_tables})
+            if guard.ok:
+                accepted_examples.append(dict(raw, source_id=source.id))
         return accepted_synonyms, accepted_examples
 
     def _admit_document_bindings(self, bindings: list[dict[str, Any]] | None) -> list[dict[str, Any]]:

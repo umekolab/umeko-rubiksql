@@ -11,6 +11,8 @@ from rubik_engine.runs.service import RunService
 
 class _Source:
     id = "source-a"
+    kind = "sqlite"
+    spec = SimpleNamespace(connection={})
     meta = SimpleNamespace(dimension=1)
 
     def __init__(self):
@@ -40,6 +42,7 @@ class RunKnowledgeOverlayTests(unittest.TestCase):
             ],
             [
                 {"id": "ex-ok", "logical_source_id": "source-a", "question": "订单数", "sql": "select count(*) from orders", "referenced_tables": ["orders"]},
+                {"id": "ex-hidden", "source_id": "source-a", "sql": "SELECT * FROM secret", "referenced_tables": ["orders"]},
                 {"id": "ex-empty", "logical_source_id": "source-a", "question": "无边界", "sql": "select 1", "referenced_tables": []},
                 {"id": "ex-denied", "logical_source_id": "source-a", "question": "秘密", "sql": "select * from secret", "referenced_tables": ["secret"]},
             ],
